@@ -1,0 +1,17 @@
+{
+  "targets": {
+    "release": {
+      "outFile": "public/world.wasm",
+      "textFile": "build/world.wat",
+      "optimizeLevel": 3,
+      "shrinkLevel": 0,
+      "converge": false,
+      "noAssert": false
+    }
+  },
+  "options": {
+    "exportRuntime": false,
+    "initialMemory": 128,
+    "maximumMemory": 1024
+  }
+}

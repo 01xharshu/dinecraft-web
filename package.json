@@ -1,0 +1,34 @@
+{
+  "name": "dinecraft-web",
+  "version": "1.0.0",
+  "description": "Dinecraft - WebGPU + WASM Open-World Voxel Sandbox",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "asc assembly/index.ts --config asconfig.json --target release",
+    "dev": "npm run build:wasm && vite",
+    "build": "npm run build:wasm && tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/01xharshu/dinecraft-web.git"
+  },
+  "keywords": [
+    "minecraft",
+    "webgpu",
+    "wasm",
+    "voxel",
+    "game"
+  ],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@webgpu/types": "^0.1.74",
+    "assemblyscript": "^0.28.20",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}
