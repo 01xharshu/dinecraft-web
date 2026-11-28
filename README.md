@@ -44,10 +44,16 @@ Explore an infinite voxel world of mountains, rivers, forests, and paved highway
 | `Right Click` | Place selected Hotbar block |
 | `1` – `9` / `Scroll` | Select Hotbar slot |
 | `F` | Enter / Exit nearest Car |
-| `V` | Toggle 1st / 3rd person driving camera |
+| `V` / `F5` / `C` | Cycle Camera (`3rd Person Character` ↔ `1st Person Arm` ↔ `3rd Person Front`) |
 | `B` | Open / Close Shop & Gold ↔ Diamond Exchange |
 | `G` | Quick-save to LocalStorage & Cookies |
 | `ESC` | Pause Menu / Back |
+
+### Mobile Touch Controls
+On phones and tablets (or when **Mobile Touch Controls** is enabled in Settings):
+- **Left Virtual Joystick**: Walk / sprint / drive & steer Cars.
+- **Right Screen Swipe**: Rotate camera smoothly.
+- **On-Screen Action Buttons**: `MINE` (hold), `PLACE`, `JUMP / BRAKE`, `DRIVE / EXIT` (when near a Car), `SHOP`, `CAM`, `PAUSE`, plus direct **tap-to-select Hotbar slots**.
 
 ---
 

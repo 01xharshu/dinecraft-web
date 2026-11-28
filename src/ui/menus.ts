@@ -107,9 +107,9 @@ export class MenusUI {
         <div class="controls-grid">
           <div><b>WASD + Space</b> Move & Jump</div>
           <div><b>Click Hold / Right</b> Mine & Place</div>
+          <div><b>V / F5</b> 3rd ↔ 1st Person</div>
           <div><b>F</b> Enter / Exit Car</div>
           <div><b>B</b> Shop & Gold↔Dia</div>
-          <div><b>1-9 / Wheel</b> Hotbar</div>
           <div><b>ESC</b> Pause & Save File</div>
         </div>
       </div>
@@ -213,9 +213,9 @@ export class MenusUI {
           </div>
           <div class="exchange-panel">
             <span style="font-size:12px;color:#d6cfc4;">EXCHANGE (${GOLD_PER_DIAMOND}G = 1D):</span>
-            <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="1" ${gold >= 10 ? '' : 'disabled'}>10G → 1D</button>
+            <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="1" ${gold >= GOLD_PER_DIAMOND ? '' : 'disabled'}>${GOLD_PER_DIAMOND}G → 1D</button>
             <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="5" ${gold >= 50 ? '' : 'disabled'}>50G → 5D</button>
-            <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="1" ${diamonds >= 1 ? '' : 'disabled'}>1D → 10G</button>
+            <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="1" ${diamonds >= 1 ? '' : 'disabled'}>1D → ${GOLD_PER_DIAMOND}G</button>
             <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="5" ${diamonds >= 5 ? '' : 'disabled'}>5D → 50G</button>
           </div>
         </div>
@@ -296,6 +296,22 @@ export class MenusUI {
             <input type="range" id="set-day" min="0" max="2.0" step="0.1" value="${draft.dayCycleSpeed}">
           </div>
           <div class="setting-item">
+            <label>Default Camera View</label>
+            <select class="mc-input" id="set-cam">
+              <option value="third_back" ${draft.cameraMode === 'third_back' ? 'selected' : ''}>3rd Person (Character)</option>
+              <option value="first" ${draft.cameraMode === 'first' ? 'selected' : ''}>1st Person (Arm)</option>
+              <option value="third_front" ${draft.cameraMode === 'third_front' ? 'selected' : ''}>3rd Person Front</option>
+            </select>
+          </div>
+          <div class="setting-item">
+            <label>Mobile Touch Controls</label>
+            <select class="mc-input" id="set-touch">
+              <option value="auto" ${draft.touchMode === 'auto' ? 'selected' : ''}>Auto (Touch Devices)</option>
+              <option value="on" ${draft.touchMode === 'on' ? 'selected' : ''}>Always On</option>
+              <option value="off" ${draft.touchMode === 'off' ? 'selected' : ''}>Off</option>
+            </select>
+          </div>
+          <div class="setting-item">
             <label>Show Radar Minimap</label>
             <input type="checkbox" id="set-map" ${draft.showMinimap ? 'checked' : ''}>
           </div>
@@ -331,6 +347,16 @@ export class MenusUI {
     bindRange('#set-fog', '#val-fog', (v) => v.toFixed(1), (v) => (draft.fogDensity = v));
     bindRange('#set-day', '#val-day', (v) => `${v.toFixed(1)}x`, (v) => (draft.dayCycleSpeed = v));
 
+    const camSel = this.settingsEl.querySelector('#set-cam') as HTMLSelectElement;
+    camSel.addEventListener('change', () => {
+      draft.cameraMode = camSel.value as GameSettings['cameraMode'];
+      apply();
+    });
+    const touchSel = this.settingsEl.querySelector('#set-touch') as HTMLSelectElement;
+    touchSel.addEventListener('change', () => {
+      draft.touchMode = touchSel.value as GameSettings['touchMode'];
+      apply();
+    });
     const mapChk = this.settingsEl.querySelector('#set-map') as HTMLInputElement;
     mapChk.addEventListener('change', () => {
       draft.showMinimap = mapChk.checked;

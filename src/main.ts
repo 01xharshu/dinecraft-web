@@ -2,21 +2,31 @@ import './ui/styles.css';
 import {
   BLOCK_META,
   BlockId,
+  CameraMode,
   GameScreen,
   GameSettings,
   HotbarSlot,
   SaveGameData,
+  WeaponType,
+  isMobileDevice,
 } from './types';
 import { WasmWorldEngine } from './wasm/wasmBridge';
 import { WebGPURenderer } from './render/webgpuRenderer';
 import { mat4Invert, mat4LookAt, mat4Multiply, mat4Perspective } from './render/math';
 import { WorldManager } from './world/worldManager';
 import { SoundEngine } from './audio/soundEngine';
-import { EntitySystem } from './entities/entitySystem';
+import { EntitySystem, PlayerRenderState } from './entities/entitySystem';
 import { GOLD_PER_DIAMOND, ShopItem } from './economy/shopSystem';
 import { SaveSystem } from './storage/saveSystem';
 import { HudUI } from './ui/hud';
 import { MenusUI } from './ui/menus';
+import { TouchControls } from './ui/touchControls';
+
+// The shop entrance is on its south side (+Z), so this keeps a fresh spawn
+// close to the trading hall while facing its doorway.
+const SHOP_SPAWN_X = -8;
+const SHOP_SPAWN_Z = 5;
+const SHOP_SPAWN_YAW = Math.PI;
 
 class DinecraftGame {
   private canvas: HTMLCanvasElement;
@@ -29,6 +39,7 @@ class DinecraftGame {
   private entities!: EntitySystem;
   private hud!: HudUI;
   private menus!: MenusUI;
+  private touch!: TouchControls;
 
   private settings: GameSettings;
   private screen: GameScreen = 'title';
@@ -55,6 +66,7 @@ class DinecraftGame {
     selectedSlot: 0,
     pickaxeLevel: 1,
     armorLevel: 1,
+    activeWeapon: 'pickaxe' as WeaponType,
     inCarId: null as string | null,
     hotbar: [] as HotbarSlot[],
   };
@@ -69,7 +81,11 @@ class DinecraftGame {
   private mouseDownLeft = false;
   private miningBlockKey = '';
   private miningProgress = 0;
-  private firstPersonDriving = false;
+  private cameraMode: CameraMode = 'third_back';
+  private playerWalkPhase = 0;
+  private playerIsMoving = false;
+  private actionSwing = 0;
+  private weaponCooldown = 0;
   private lavaDamageCooldown = 0;
   private stepCooldown = 0;
   private autoSaveTimer = 0;
@@ -81,6 +97,7 @@ class DinecraftGame {
     this.canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
     this.uiRoot = document.getElementById('ui-root') as HTMLElement;
     this.settings = this.saveSys.loadSettings();
+    this.cameraMode = this.settings.cameraMode || 'third_back';
     this.applyAudioSettings();
   }
 
@@ -102,7 +119,22 @@ class DinecraftGame {
 
     this.world = new WorldManager(this.wasm, this.renderer);
     this.entities = new EntitySystem(this.world, this.sound);
-    this.hud = new HudUI(this.uiRoot);
+    this.hud = new HudUI(this.uiRoot, (slotIdx) => {
+      this.player.selectedSlot = slotIdx;
+    });
+    this.touch = new TouchControls(this.uiRoot, {
+      onPlace: () => this.tryPlaceBlock(),
+      onCarToggle: () => this.toggleCar(),
+      onCameraCycle: () => this.cycleCameraMode(),
+      onOpenShop: () => this.openShop(),
+      onPause: () => this.openPauseMenu(),
+      onLookDelta: (dx, dy) => {
+        const sens = 0.0048 * this.settings.mouseSensitivity;
+        this.player.yaw -= dx * sens;
+        const inv = this.settings.invertY ? 1 : -1;
+        this.player.pitch = Math.max(-1.5, Math.min(1.5, this.player.pitch + dy * sens * inv));
+      },
+    });
     this.menus = new MenusUI(this.uiRoot, {
       onNewWorld: (name, seed) => this.startNewWorld(name, seed),
       onContinueLocal: () => this.continueLocalSave(),
@@ -130,8 +162,10 @@ class DinecraftGame {
       onConvertCurrency: (dir, amt) => this.convertCurrency(dir, amt),
       onUpdateSettings: (s) => {
         this.settings = s;
+        this.cameraMode = s.cameraMode;
         this.saveSys.saveSettings(s);
         this.applyAudioSettings();
+        this.syncTouchVisibility();
       },
       onClearLocalSave: () => {
         this.saveSys.clearLocalSave();
@@ -139,9 +173,11 @@ class DinecraftGame {
       },
       onRespawn: () => {
         this.player.health = this.player.maxHealth;
-        this.player.x = 0.5;
-        this.player.z = this.world.getRoadCenterZ(0.5) - 5;
+        this.player.x = SHOP_SPAWN_X;
+        this.player.z = SHOP_SPAWN_Z;
         this.player.y = this.world.findHighestSolidY(this.player.x, this.player.z) + 1;
+        this.player.yaw = SHOP_SPAWN_YAW;
+        this.player.pitch = -0.05;
         this.player.vx = this.player.vy = this.player.vz = 0;
         this.player.inCarId = null;
         this.resumeGame();
@@ -173,12 +209,40 @@ class DinecraftGame {
   }
 
   private handleResize(): void {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const maxDpr = isMobileDevice() ? 1.5 : 2;
+    const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const w = Math.floor(window.innerWidth * dpr);
     const h = Math.floor(window.innerHeight * dpr);
     this.canvas.width = w;
     this.canvas.height = h;
     this.renderer.resize(w, h);
+    this.syncTouchVisibility();
+  }
+
+  private shouldShowTouchControls(): boolean {
+    if (this.screen !== 'playing') return false;
+    if (this.settings.touchMode === 'on') return true;
+    if (this.settings.touchMode === 'off') return false;
+    return isMobileDevice();
+  }
+
+  private syncTouchVisibility(): void {
+    if (this.touch) {
+      this.touch.setVisible(this.shouldShowTouchControls());
+    }
+  }
+
+  private cycleCameraMode(): void {
+    const order: CameraMode[] = ['third_back', 'first', 'third_front'];
+    const nextIdx = (order.indexOf(this.cameraMode) + 1) % order.length;
+    this.cameraMode = order[nextIdx];
+    const label =
+      this.cameraMode === 'third_back'
+        ? '3rd Person (Minecraft Character)'
+        : this.cameraMode === 'first'
+        ? '1st Person'
+        : '3rd Person Front';
+    this.hud.showToast(`Camera: ${label}`);
   }
 
   private defaultHotbar(): HotbarSlot[] {
@@ -199,44 +263,38 @@ class DinecraftGame {
     this.worldName = name;
     this.world.reset(seed);
     this.world.preloadArea(0, 0, 3);
-    const spawnZ = this.world.getRoadCenterZ(0) - 5;
-    const spawnY = this.world.findHighestSolidY(0, spawnZ) + 0.2;
+    const spawnY = this.world.findHighestSolidY(SHOP_SPAWN_X, SHOP_SPAWN_Z) + 0.2;
 
     this.player = {
-      x: 0.5,
+      x: SHOP_SPAWN_X,
       y: spawnY,
-      z: spawnZ,
+      z: SHOP_SPAWN_Z,
       vx: 0, vy: 0, vz: 0,
-      yaw: 0.35,
+      yaw: SHOP_SPAWN_YAW,
       pitch: -0.05,
       onGround: false,
       health: 100,
       maxHealth: 100,
-      gold: 85,
-      diamonds: 2,
+      gold: 0,
+      diamonds: 0,
       selectedSlot: 0,
       pickaxeLevel: 1,
       armorLevel: 1,
+      activeWeapon: 'pickaxe',
       inCarId: null,
       hotbar: this.defaultHotbar(),
     };
     this.stats = { blocksMined: 0, dragonsSlain: 0, distanceDriven: 0 };
 
-    // Spawn 1 starter parked Car on the road nearby + 1 starter Guardian Drone so user sees both immediately, while more can be bought in Shop!
-    const roadZ = this.world.getRoadCenterZ(4);
-    const roadY = this.world.getRoadHeight(4) + 1;
-    this.entities.initWorldEntities(
-      [{ id: 'starter_car', x: 4.5, y: roadY, z: roadZ, yaw: Math.PI * 0.5, color: '#e53935', tier: 1 }],
-      [],
-      [{ id: 'starter_drone', tier: 1 }]
-    );
+    // Start with 0 Cars, 0 Miners, and 0 Drones — mine Gold & Diamond ores and buy them in the Shop [B]!
+    this.entities.initWorldEntities([], [], []);
   }
 
   private startNewWorld(name: string, seed: number): void {
     this.sound.playUiClick();
     this.initDefaultWorldData(seed, name);
     this.resumeGame();
-    this.hud.showToast(`Welcome to ${name}! Press [B] for Shop, [F] near Car to drive!`);
+    this.hud.showToast(`Mine Gold & Diamond ores nearby, then press [B] to buy Cars, Miners & Drones!`);
   }
 
   private continueLocalSave(): void {
@@ -272,6 +330,7 @@ class DinecraftGame {
       ...save.player,
       vx: 0, vy: 0, vz: 0, onGround: false,
       hotbar: save.player.hotbar?.length === 9 ? save.player.hotbar : this.defaultHotbar(),
+      activeWeapon: save.player.activeWeapon || 'pickaxe',
     };
     this.stats = save.stats || { blocksMined: 0, dragonsSlain: 0, distanceDriven: 0 };
     this.entities.initWorldEntities(save.cars, save.miners, save.drones);
@@ -298,6 +357,7 @@ class DinecraftGame {
         hotbar: this.player.hotbar,
         pickaxeLevel: this.player.pickaxeLevel,
         armorLevel: this.player.armorLevel,
+        activeWeapon: this.player.activeWeapon,
         inCarId: this.player.inCarId,
       },
       cars: this.entities.cars.map((c) => ({
@@ -329,6 +389,7 @@ class DinecraftGame {
     this.sound.updateCarEngine(false, 0);
     if (document.pointerLockElement) document.exitPointerLock();
     this.hud.setVisible(false);
+    this.syncTouchVisibility();
     this.menus.showTitle(
       this.saveSys.getCookieSummary(),
       this.saveSys.hasLocalSave(),
@@ -341,6 +402,7 @@ class DinecraftGame {
     this.previousPauseOrTitle = 'paused';
     this.sound.updateCarEngine(false, 0);
     if (document.pointerLockElement) document.exitPointerLock();
+    this.syncTouchVisibility();
     this.menus.showPause({
       blocksMined: this.stats.blocksMined,
       dragonsSlain: this.stats.dragonsSlain,
@@ -354,12 +416,14 @@ class DinecraftGame {
     this.screen = 'shop';
     this.sound.updateCarEngine(false, 0);
     if (document.pointerLockElement) document.exitPointerLock();
+    this.syncTouchVisibility();
     this.menus.showShop(this.player.gold, this.player.diamonds);
   }
 
   private openSettings(): void {
     this.screen = 'settings';
     if (document.pointerLockElement) document.exitPointerLock();
+    this.syncTouchVisibility();
     this.menus.showSettings(this.settings);
   }
 
@@ -367,7 +431,10 @@ class DinecraftGame {
     this.screen = 'playing';
     this.menus.hideAll();
     this.hud.setVisible(true);
-    this.canvas.requestPointerLock?.();
+    this.syncTouchVisibility();
+    if (!isMobileDevice()) {
+      this.canvas.requestPointerLock?.();
+    }
   }
 
   private convertCurrency(direction: 'goldToDiamond' | 'diamondToGold', amount: number): void {
@@ -473,18 +540,35 @@ class DinecraftGame {
         return;
       }
 
+      if (e.code === 'KeyE') {
+        const nearVillageShop = Math.hypot(this.player.x + 8, this.player.z) < 9;
+        if (nearVillageShop) {
+          this.openShop();
+          return;
+        }
+      }
+
       if (e.code === 'KeyF') {
         this.toggleCar();
         return;
       }
 
-      if (e.code === 'KeyV' && this.player.inCarId) {
-        this.firstPersonDriving = !this.firstPersonDriving;
+      if (e.code === 'KeyV' || e.code === 'F5' || e.code === 'KeyC') {
+        if (e.code === 'F5') e.preventDefault();
+        this.cycleCameraMode();
         return;
       }
 
       if (e.code === 'KeyG') {
         this.saveCurrentGame(true);
+        return;
+      }
+
+      if (e.code === 'KeyQ') {
+        const weapons: WeaponType[] = ['pickaxe', 'axe', 'slingshot', 'shotgun', 'mp5', 'ak47', 'machine_gun'];
+        const next = (weapons.indexOf(this.player.activeWeapon) + 1) % weapons.length;
+        this.player.activeWeapon = weapons[next];
+        this.hud.showToast(`Equipped ${this.player.activeWeapon.replace('_', ' ').toUpperCase()} [Q]`);
         return;
       }
 
@@ -568,18 +652,121 @@ class DinecraftGame {
     ];
   }
 
+  private getCameraSetup(): { camPos: [number, number, number]; lookTarget: [number, number, number]; lookDir: [number, number, number]; camToEyeDist: number } {
+    const dir = this.getLookDir();
+    const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
+
+    if (this.screen === 'title') {
+      const ang = this.totalTime * 0.14;
+      const camPos: [number, number, number] = [
+        Math.cos(ang) * 34 + 16,
+        62 + Math.sin(ang * 1.5) * 4,
+        Math.sin(ang) * 34 + 10,
+      ];
+      return { camPos, lookTarget: [22, 43, 18], lookDir: dir, camToEyeDist: 0 };
+    }
+
+    if (this.player.inCarId) {
+      if (this.cameraMode === 'first') {
+        const camPos: [number, number, number] = [this.player.x, this.player.y + 1.35, this.player.z];
+        return {
+          camPos,
+          lookTarget: [camPos[0] + dir[0], camPos[1] + dir[1], camPos[2] + dir[2]],
+          lookDir: dir,
+          camToEyeDist: 0,
+        };
+      }
+      const sign = this.cameraMode === 'third_front' ? 1 : -1;
+      const dist = 6.5;
+      const camPos: [number, number, number] = [
+        this.player.x + dir[0] * dist * sign,
+        this.player.y + 3.0 - dir[1] * 2.5 * sign,
+        this.player.z + dir[2] * dist * sign,
+      ];
+      return {
+        camPos,
+        lookTarget: [this.player.x, this.player.y + 1.2, this.player.z],
+        lookDir: dir,
+        camToEyeDist: dist,
+      };
+    }
+
+    if (this.cameraMode === 'first') {
+      return {
+        camPos: eye,
+        lookTarget: [eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]],
+        lookDir: dir,
+        camToEyeDist: 0,
+      };
+    }
+
+    // 3rd Person Back or Front with solid-block camera collision pull-forward
+    const sign = this.cameraMode === 'third_front' ? 1 : -1;
+    const desiredDist = 4.2;
+    let safeDist = desiredDist;
+    for (let d = 0.4; d <= desiredDist; d += 0.2) {
+      const tx = eye[0] + dir[0] * d * sign;
+      const ty = eye[1] + dir[1] * d * sign + 0.35;
+      const tz = eye[2] + dir[2] * d * sign;
+      if (this.world.isSolidAt(tx, ty, tz)) {
+        safeDist = Math.max(0.6, d - 0.35);
+        break;
+      }
+    }
+    const camPos: [number, number, number] = [
+      eye[0] + dir[0] * safeDist * sign,
+      eye[1] + dir[1] * safeDist * sign + 0.35,
+      eye[2] + dir[2] * safeDist * sign,
+    ];
+    const targetDir: [number, number, number] =
+      this.cameraMode === 'third_front'
+        ? [-dir[0], -dir[1], -dir[2]]
+        : dir;
+    return {
+      camPos,
+      lookTarget: [
+        eye[0] + targetDir[0] * 8,
+        eye[1] + targetDir[1] * 8,
+        eye[2] + targetDir[2] * 8,
+      ],
+      lookDir: targetDir,
+      camToEyeDist: safeDist,
+    };
+  }
+
+  private getTargetRaycast(camSetup: ReturnType<DinecraftGame['getCameraSetup']>) {
+    if (this.cameraMode === 'first') {
+      const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
+      return this.world.raycast(eye, camSetup.lookDir, 6.5, 0.1);
+    }
+    const rayDir: [number, number, number] = this.getLookDir();
+    const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
+    return this.world.raycast(eye, rayDir, 6.5, 0.1);
+  }
+
   private tryAttackDragon(): void {
+    this.actionSwing = 1.0;
+    if (this.weaponCooldown > 0) return;
+    const weapon = this.player.activeWeapon;
+    const firearm = weapon === 'shotgun' || weapon === 'mp5' || weapon === 'ak47' || weapon === 'machine_gun';
+    const range = weapon === 'slingshot' ? 32 : firearm ? 75 : weapon === 'axe' ? 10 : 45;
+    const damage = weapon === 'slingshot' ? 15 : weapon === 'shotgun' ? 44 : weapon === 'mp5' ? 13 : weapon === 'ak47' ? 20 : weapon === 'machine_gun' ? 11 : weapon === 'axe' ? 34 : 18 + this.player.pickaxeLevel * 4;
+    this.weaponCooldown = weapon === 'mp5' || weapon === 'machine_gun' ? 0.12 : weapon === 'ak47' ? 0.18 : weapon === 'shotgun' ? 0.65 : 0.46;
     const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
     const dir = this.getLookDir();
+    if (this.entities.damageHostile(eye, dir, range, damage)) {
+      this.sound.playHit();
+      return;
+    }
     for (const dr of this.entities.dragons) {
       const vx = dr.x - eye[0];
       const vy = dr.y - eye[1];
       const vz = dr.z - eye[2];
       const dist = Math.hypot(vx, vy, vz);
-      if (dist > 45) continue;
+      if (dist > range) continue;
       const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / dist;
-      if (dot > 0.94) {
-        dr.hp -= 18 + this.player.pickaxeLevel * 4;
+      if (dot > (weapon === 'machine_gun' ? 0.975 : 0.94)) {
+        dr.hp -= damage;
         dr.hitFlash = 0.2;
         this.sound.playHit();
         break;
@@ -593,7 +780,7 @@ class DinecraftGame {
     if (!slot || slot.count <= 0 || !BLOCK_META[slot.blockId].placeable) return;
 
     const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
-    const hit = this.world.raycast(eye, this.getLookDir(), 6.5);
+    const hit = this.world.raycast(eye, this.getLookDir(), 6.5, 0.1);
     if (!hit) return;
 
     const px = hit.x + hit.nx;
@@ -613,6 +800,7 @@ class DinecraftGame {
 
     this.world.setBlock(px, py, pz, slot.blockId);
     slot.count--;
+    this.actionSwing = 1.0;
     this.sound.playPlace();
   }
 
@@ -641,8 +829,19 @@ class DinecraftGame {
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { mx += cosY; mz -= sinY; }
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { mx -= cosY; mz += sinY; }
 
+    // Merge virtual analog joystick input
+    if (this.touch?.enabled) {
+      const jx = this.touch.joyX;
+      const jy = this.touch.joyY;
+      if (Math.hypot(jx, jy) > 0.12) {
+        mx += sinY * jy - cosY * jx;
+        mz += cosY * jy + sinY * jx;
+      }
+    }
+
     const mLen = Math.hypot(mx, mz);
-    const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const joyFullSprint = this.touch?.enabled && Math.hypot(this.touch.joyX, this.touch.joyY) > 0.88;
+    const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || joyFullSprint;
     const speed = sprinting ? 8.8 : 5.8;
     if (mLen > 0) {
       mx = (mx / mLen) * speed;
@@ -660,13 +859,14 @@ class DinecraftGame {
       }
     }
 
+    const jumpActive = this.keys.has('Space') || (this.touch?.enabled && this.touch.jumpHeld);
     if (inWater) {
       this.player.vy -= 8 * dt;
-      if (this.keys.has('Space')) this.player.vy = 5.2;
+      if (jumpActive) this.player.vy = 5.2;
       this.player.vy = Math.max(-4, this.player.vy);
     } else {
       this.player.vy -= 24 * dt;
-      if (this.keys.has('Space') && this.player.onGround) {
+      if (jumpActive && this.player.onGround) {
         this.player.vy = 8.8;
         this.player.onGround = false;
       }
@@ -715,6 +915,12 @@ class DinecraftGame {
         this.sound.playStep();
       }
     }
+    this.playerIsMoving = mLen > 0;
+    if (this.playerIsMoving) {
+      this.playerWalkPhase += dt * (sprinting ? 12 : 8.5);
+    } else {
+      this.playerWalkPhase = 0;
+    }
   }
 
   private collidesPlayer(x: number, y: number, z: number, r: number): boolean {
@@ -761,22 +967,32 @@ class DinecraftGame {
       this.fpsFrames = 0;
     }
 
+    this.actionSwing = Math.max(0, this.actionSwing - dt * 4.2);
+    this.weaponCooldown = Math.max(0, this.weaponCooldown - dt);
+
+    const camSetup = this.getCameraSetup();
     let targetHit = null;
     if (this.screen === 'playing') {
       this.updatePlayerPhysics(dt);
 
       // Mining raycast & progressive block breaking
+      const mineActive = (this.mouseDownLeft || (this.touch?.enabled && this.touch.mineHeld)) && this.player.activeWeapon !== 'machine_gun';
       if (!this.player.inCarId) {
-        const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
-        targetHit = this.world.raycast(eye, this.getLookDir(), 6.5);
-        if (this.mouseDownLeft && targetHit) {
+        targetHit = this.getTargetRaycast(camSetup);
+        if (mineActive) {
+          this.actionSwing = (this.totalTime * 3.8) % 1;
+        }
+        if (this.mouseDownLeft && (this.player.activeWeapon === 'machine_gun' || this.player.activeWeapon === 'mp5' || this.player.activeWeapon === 'ak47')) {
+          this.tryAttackDragon();
+        }
+        if (mineActive && targetHit) {
           const meta = BLOCK_META[targetHit.blockId];
           const k = `${targetHit.x},${targetHit.y},${targetHit.z}`;
           if (k !== this.miningBlockKey) {
             this.miningBlockKey = k;
             this.miningProgress = 0;
           }
-          const speedMult = 1 + (this.player.pickaxeLevel - 1) * 0.55;
+          const speedMult = (this.player.activeWeapon === 'axe' ? 1.65 : 1) + (this.player.pickaxeLevel - 1) * 0.55;
           this.miningProgress += (dt * speedMult) / Math.max(0.15, meta.hardness);
           if (this.miningProgress >= 1) {
             this.world.setBlock(targetHit.x, targetHit.y, targetHit.z, BlockId.AIR);
@@ -807,11 +1023,13 @@ class DinecraftGame {
       }
     }
 
-    // Driving controls
+    // Driving controls (keyboard + mobile virtual joystick)
+    const joyThrottle = this.touch?.enabled && Math.abs(this.touch.joyY) > 0.15 ? this.touch.joyY : 0;
+    const joySteer = this.touch?.enabled && Math.abs(this.touch.joyX) > 0.15 ? -this.touch.joyX : 0;
     const driveInput = {
-      throttle: (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0),
-      steer: (this.keys.has('KeyA') ? 1 : 0) - (this.keys.has('KeyD') ? 1 : 0),
-      brake: this.keys.has('Space'),
+      throttle: ((this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0)) || joyThrottle,
+      steer: ((this.keys.has('KeyA') ? 1 : 0) - (this.keys.has('KeyD') ? 1 : 0)) || joySteer,
+      brake: this.keys.has('Space') || (this.touch?.enabled && this.touch.jumpHeld),
     };
 
     const entRes = this.entities.update(
@@ -841,30 +1059,8 @@ class DinecraftGame {
     // Stream chunks around camera/player
     this.world.update(this.player.x, this.player.z, this.settings.renderDistance, 4);
 
-    // Camera setup (AAA Title cinematic flyover vs Gameplay 1st/3rd person)
-    let camPos: [number, number, number];
-    let lookTarget: [number, number, number];
-    if (this.screen === 'title') {
-      const ang = this.totalTime * 0.14;
-      camPos = [Math.cos(ang) * 34 + 16, 62 + Math.sin(ang * 1.5) * 4, Math.sin(ang) * 34 + 10];
-      lookTarget = [22, 43, 18];
-    } else if (this.player.inCarId && !this.firstPersonDriving) {
-      const dir = this.getLookDir();
-      camPos = [
-        this.player.x - dir[0] * 6.5,
-        this.player.y + 3.2 - dir[1] * 3.0,
-        this.player.z - dir[2] * 6.5,
-      ];
-      lookTarget = [
-        this.player.x + dir[0] * 6,
-        this.player.y + 1.6 + dir[1] * 2,
-        this.player.z + dir[2] * 6,
-      ];
-    } else {
-      const dir = this.getLookDir();
-      camPos = [this.player.x, this.player.y + 1.62, this.player.z];
-      lookTarget = [camPos[0] + dir[0], camPos[1] + dir[1], camPos[2] + dir[2]];
-    }
+    // Camera setup (recomputed after movement for zero frame lag)
+    const { camPos, lookTarget } = this.getCameraSetup();
 
     const aspect = this.canvas.width / Math.max(1, this.canvas.height);
     const proj = mat4Perspective((this.settings.fov * Math.PI) / 180, aspect, 0.1, 260);
@@ -895,11 +1091,32 @@ class DinecraftGame {
       skyHorizon[2] * (1 - underground) + 0.02 * underground,
     ];
 
+    const heldSlot = this.player.hotbar[this.player.selectedSlot];
+    const playerRenderState: PlayerRenderState | null =
+      this.screen === 'title'
+        ? null
+        : {
+            x: this.player.x,
+            y: this.player.y,
+            z: this.player.z,
+            yaw: this.player.yaw,
+            pitch: this.player.pitch,
+            walkPhase: this.playerWalkPhase,
+            isMoving: this.playerIsMoving,
+            actionSwing: this.actionSwing,
+            heldBlock: heldSlot && heldSlot.count > 0 ? heldSlot.blockId : null,
+            pickaxeLevel: this.player.pickaxeLevel,
+            armorLevel: this.player.armorLevel,
+            inCarId: this.player.inCarId,
+            cameraMode: this.cameraMode,
+            activeWeapon: this.player.activeWeapon,
+          };
+
     const entityMesh = this.entities.buildRenderMesh(
       targetHit,
       this.miningProgress,
-      this.player.inCarId,
-      this.firstPersonDriving
+      playerRenderState,
+      camPos
     );
 
     this.renderer.render({
@@ -925,6 +1142,7 @@ class DinecraftGame {
       const nearCar = !activeCar
         ? this.entities.findNearestCar(this.player.x, this.player.y, this.player.z, 5.2)
         : null;
+      this.touch.updateContext(Boolean(nearCar), Boolean(activeCar));
       const nearBot =
         this.entities.bots.find(
           (b) => Math.hypot(b.x - this.player.x, b.y - this.player.y, b.z - this.player.z) < 4.5
@@ -938,6 +1156,7 @@ class DinecraftGame {
           maxHealth: this.player.maxHealth,
           pickaxeLevel: this.player.pickaxeLevel,
           armorLevel: this.player.armorLevel,
+          activeWeapon: this.player.activeWeapon,
           selectedSlot: this.player.selectedSlot,
           hotbar: this.player.hotbar,
           playerX: this.player.x,

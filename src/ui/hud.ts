@@ -1,4 +1,4 @@
-import { BLOCK_META, BlockId, HotbarSlot } from '../types';
+import { BLOCK_META, BlockId, HotbarSlot, WeaponType } from '../types';
 import { getBlockIconUrl, getShopItemIconUrl } from '../render/textures';
 import { CarEntity, DragonEntity, NpcBotEntity } from '../entities/entitySystem';
 import { WorldManager } from '../world/worldManager';
@@ -10,6 +10,7 @@ export interface HudSnapshot {
   maxHealth: number;
   pickaxeLevel: number;
   armorLevel: number;
+  activeWeapon: WeaponType;
   selectedSlot: number;
   hotbar: HotbarSlot[];
   playerX: number;
@@ -51,10 +52,13 @@ export class HudUI {
   private carSurfaceEl!: HTMLElement;
   private toastEl!: HTMLElement;
   private damageFlashEl!: HTMLElement;
+  private routeEl!: HTMLElement;
   private lastHotbarHash = '';
   private minimapTick = 0;
+  private onSelectSlot?: (idx: number) => void;
 
-  constructor(parent: HTMLElement) {
+  constructor(parent: HTMLElement, onSelectSlot?: (idx: number) => void) {
+    this.onSelectSlot = onSelectSlot;
     this.root = document.createElement('div');
     this.root.id = 'hud-layer';
     this.root.className = 'hidden';
@@ -83,6 +87,7 @@ export class HudUI {
         </div>
       </div>
       <div class="toast-container" id="hud-toasts"></div>
+      <div class="route-panel" id="hud-route"></div>
       <div class="hud-bottom">
         <div class="prompt-banner hidden" id="hud-prompt"></div>
         <div class="vitals-row">
@@ -118,6 +123,7 @@ export class HudUI {
     this.carSurfaceEl = this.root.querySelector('#hud-car-surface')!;
     this.toastEl = this.root.querySelector('#hud-toasts')!;
     this.damageFlashEl = this.root.querySelector('#hud-damage-flash')!;
+    this.routeEl = this.root.querySelector('#hud-route')!;
   }
 
   setVisible(visible: boolean): void {
@@ -149,6 +155,8 @@ export class HudUI {
       <span class="chip">🛸 ${s.dronesCount}</span>
       <span class="chip">Pick Lv.${s.pickaxeLevel}</span>
       <span class="chip">Armor Lv.${s.armorLevel}</span>
+      <span class="chip">⚔ ${s.activeWeapon.replace('_', ' ').toUpperCase()} [Q]</span>
+      <span class="chip">[V/F5] Cam</span>
       <span class="chip">[B] Shop</span>
       <span class="chip">[ESC] Pause</span>
       <span class="chip">${s.fps} FPS • ${s.gpuName.slice(0, 14)}</span>
@@ -165,6 +173,17 @@ export class HudUI {
       <span class="wp-dragon">🐉 Dragon: ${s.nearestDragonDist < 900 ? Math.round(s.nearestDragonDist) + 'm' : 'Far'}</span>
     `;
     this.dragonAlertEl.classList.toggle('hidden', !s.dragonThreat);
+
+    const landmarks = [
+      { label: '🏛 India Gate', x: 30, z: 4 },
+      { label: '⛺ Explorer Camp', x: 25, z: -18 },
+      { label: '🕳 Cave Gate', x: 52, z: 28 },
+      { label: '⛵ River Boat', x: world.getRiverCenterX(42), z: 42 },
+    ];
+    const nextLandmark = landmarks
+      .map((landmark) => ({ ...landmark, distance: Math.round(Math.hypot(landmark.x - s.playerX, landmark.z - s.playerZ)) }))
+      .sort((a, b) => a.distance - b.distance)[0];
+    this.routeEl.textContent = `NEXT LANDMARK  ${nextLandmark.label}  ${nextLandmark.distance}m`;
 
     // Biome indicator
     let biome = 'Open Meadows';
@@ -188,9 +207,14 @@ export class HudUI {
     // Prompt banner
     const prompts: string[] = [];
     if (!s.inCar && s.nearCar) prompts.push('Press [F] to Drive Car');
-    if (s.nearBot) prompts.push(`🤖 ${s.nearBot.name}: "Watch out for Sky Dragons! Buy Drones & Cars with [B]!"`);
+    const nearShop = Math.hypot(s.playerX + 8, s.playerZ) < 8.5 && s.playerY > 30;
+    if (nearShop) prompts.push('🏪 Village Shop — Press [E] or [B] to Buy Cars, Miners & Drones!');
+    if (s.nearBot) prompts.push(`🤖 ${s.nearBot.name}: "Mine Gold & Diamond ores nearby, then buy Drones & Cars in the Shop [B]!"`);
     if (prompts.length > 0) {
       this.promptEl.textContent = prompts.join('  •  ');
+      this.promptEl.classList.remove('hidden');
+    } else if (s.dronesCount === 0 || s.carsCount === 0 || s.minersCount === 0) {
+      this.promptEl.textContent = `🎯 Goal: Mine Gold & Diamond ores around Spawn (${s.gold}G / ${s.diamonds}D) → Press [B] to unlock Miner (32G), Drone (40G) & Car (45G)!`;
       this.promptEl.classList.remove('hidden');
     } else {
       this.promptEl.classList.add('hidden');
@@ -221,9 +245,16 @@ export class HudUI {
           const active = idx === s.selectedSlot ? 'active' : '';
           const icon = slot.count > 0 ? `<img src="${getBlockIconUrl(slot.blockId)}" alt="">` : '';
           const count = slot.count > 0 ? `<span class="slot-count">${slot.count}</span>` : '';
-          return `<div class="hotbar-slot ${active}"><span class="slot-key">${idx + 1}</span>${icon}${count}</div>`;
+          return `<div class="hotbar-slot ${active}" data-slot="${idx}"><span class="slot-key">${idx + 1}</span>${icon}${count}</div>`;
         })
         .join('');
+      this.hotbarEl.querySelectorAll('.hotbar-slot').forEach((el) => {
+        el.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          const idx = Number(el.getAttribute('data-slot'));
+          if (!Number.isNaN(idx)) this.onSelectSlot?.(idx);
+        });
+      });
     }
 
     // Minimap (update every ~4 frames)

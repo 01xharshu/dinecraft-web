@@ -72,6 +72,10 @@ export interface HotbarSlot {
   count: number;
 }
 
+export type CameraMode = 'third_back' | 'first' | 'third_front';
+export type TouchMode = 'auto' | 'on' | 'off';
+export type WeaponType = 'pickaxe' | 'axe' | 'slingshot' | 'shotgun' | 'mp5' | 'ak47' | 'machine_gun';
+
 export interface GameSettings {
   renderDistance: number; // 3..8 chunks radius
   fov: number; // 60..105 degrees
@@ -83,10 +87,16 @@ export interface GameSettings {
   showMinimap: boolean;
   invertY: boolean;
   dayCycleSpeed: number; // 0..2
+  cameraMode: CameraMode;
+  touchMode: TouchMode;
 }
 
+export const isMobileDevice = (): boolean =>
+  typeof window !== 'undefined' &&
+  ('ontouchstart' in window || navigator.maxTouchPoints > 0 || window.innerWidth <= 900);
+
 export const DEFAULT_SETTINGS: GameSettings = {
-  renderDistance: 5,
+  renderDistance: isMobileDevice() ? 4 : 5,
   fov: 75,
   mouseSensitivity: 1.0,
   masterVolume: 0.7,
@@ -96,6 +106,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   showMinimap: true,
   invertY: false,
   dayCycleSpeed: 0.5,
+  cameraMode: 'third_back',
+  touchMode: 'auto',
 };
 
 export interface SavePlayerState {
@@ -112,6 +124,7 @@ export interface SavePlayerState {
   hotbar: HotbarSlot[];
   pickaxeLevel: number;
   armorLevel: number;
+  activeWeapon?: WeaponType;
   inCarId: string | null;
 }
 

@@ -280,18 +280,194 @@ function isInsideGrandCaveTunnel(wx: i32, wy: i32, wz: i32): i32 {
 }
 
 @inline
+function isVillageExclusion(fx: f64, fz: f64): bool {
+  return fx >= -18.0 && fx <= 22.0 && fz >= -12.0 && fz <= 24.0;
+}
+
+@inline
 function isTreeAt(wx: i32, wz: i32, seed: i32): bool {
-  // Deterministic sparse grid placement + road/river/cave exclusion
-  if (rand01(wx, wz, seed + 777) < 0.986) return false;
+  // Deterministic forest placement + road/river/cave/village exclusion
+  if (rand01(wx, wz, seed + 777) < 0.962) return false;
   let fx = <f64>wx;
   let fz = <f64>wz;
+  if (isVillageExclusion(fx, fz)) return false;
   if (Math.abs(fz - getRoadCenterZ(fx)) < 6.0) return false;
   if (Math.abs(fx - getRiverCenterX(fz)) < 9.5) return false;
   if (Math.abs(fx - 52.0) < 9.0 && Math.abs(fz - 28.0) < 9.0) return false;
-  if (Math.abs(fx) < 6.0 && Math.abs(fz) < 6.0) return false;
   let surf = getSurfaceHeight(wx, wz, seed);
-  if (surf <= WATER_LEVEL + 1 || surf >= 63) return false;
+  if (surf <= WATER_LEVEL + 1 || surf >= 64) return false;
   return true;
+}
+
+@inline
+function setWorldBlockIfInChunk(
+  wx: i32, wy: i32, wz: i32,
+  baseX: i32, baseZ: i32,
+  id: u8
+): void {
+  if (wy < 1 || wy >= CHUNK_Y) return;
+  if (wx < baseX || wx >= baseX + CHUNK_X || wz < baseZ || wz >= baseZ + CHUNK_Z) return;
+  setBlock(wx - baseX, wy, wz - baseZ, id);
+}
+
+function buildBoxStructure(
+  x0: i32, y0: i32, z0: i32,
+  x1: i32, y1: i32, z1: i32,
+  wallBlock: u8,
+  floorBlock: u8,
+  roofBlock: u8,
+  pillarBlock: u8,
+  baseX: i32, baseZ: i32
+): void {
+  if (x1 < baseX || x0 >= baseX + CHUNK_X || z1 < baseZ || z0 >= baseZ + CHUNK_Z) return;
+  for (let wx = x0; wx <= x1; wx++) {
+    for (let wz = z0; wz <= z1; wz++) {
+      if (wx < baseX || wx >= baseX + CHUNK_X || wz < baseZ || wz >= baseZ + CHUNK_Z) continue;
+      let isEdgeX = wx == x0 || wx == x1;
+      let isEdgeZ = wz == z0 || wz == z1;
+      let isCorner = isEdgeX && isEdgeZ;
+
+      // Clear foundation downward slightly
+      for (let fy = y0 - 3; fy < y0; fy++) {
+        setWorldBlockIfInChunk(wx, fy, wz, baseX, baseZ, COBBLESTONE);
+      }
+
+      for (let wy = y0; wy <= y1; wy++) {
+        let blk: u8 = AIR;
+        if (wy == y0) {
+          blk = floorBlock;
+        } else if (wy == y1) {
+          blk = roofBlock;
+        } else if (isCorner) {
+          blk = pillarBlock;
+        } else if (isEdgeX || isEdgeZ) {
+          // Doorway on south (+Z) center & glass windows
+          let midX = (x0 + x1) >> 1;
+          let midZ = (z0 + z1) >> 1;
+          if (wz == z1 && Math.abs(wx - midX) <= 1 && wy <= y0 + 2) {
+            // A solid timber door with open side clearance makes every home readable.
+            blk = wx == midX ? WOOD : AIR;
+          } else if (wy == y0 + 2 && (Math.abs(wx - midX) <= 1 || Math.abs(wz - midZ) <= 1)) {
+            blk = GLASS;
+          } else {
+            blk = wallBlock;
+          }
+        }
+        setWorldBlockIfInChunk(wx, wy, wz, baseX, baseZ, blk);
+      }
+    }
+  }
+}
+
+function buildUtilityPole(wx: i32, wz: i32, baseX: i32, baseZ: i32, seed: i32): void {
+  let y = getSurfaceHeight(wx, wz, seed);
+  for (let dy = 0; dy <= 8; dy++) setWorldBlockIfInChunk(wx, y + dy, wz, baseX, baseZ, dy == 8 ? GLOWSTONE : WOOD);
+  for (let dx = -2; dx <= 2; dx++) {
+    setWorldBlockIfInChunk(wx + dx, y + 7, wz, baseX, baseZ, WOOD);
+    if (Math.abs(dx) == 2) setWorldBlockIfInChunk(wx + dx, y + 6, wz, baseX, baseZ, GLOWSTONE);
+  }
+}
+
+function buildCamp(cx: i32, cz: i32, baseX: i32, baseZ: i32, seed: i32): void {
+  let y = getSurfaceHeight(cx, cz, seed);
+  for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) {
+    if (Math.abs(dx) == 3 || Math.abs(dz) == 3) setWorldBlockIfInChunk(cx + dx, y, cz + dz, baseX, baseZ, COBBLESTONE);
+  }
+  // Two canvas-like tent slopes and a warm fire ring.
+  for (let dx = -2; dx <= 2; dx++) {
+    let h = 3 - Math.abs(dx);
+    for (let dy = 1; dy <= h; dy++) {
+      setWorldBlockIfInChunk(cx + dx, y + dy, cz - 2, baseX, baseZ, LEAVES);
+      setWorldBlockIfInChunk(cx + dx, y + dy, cz + 2, baseX, baseZ, LEAVES);
+    }
+  }
+  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    if (Math.abs(dx) + Math.abs(dz) == 1) setWorldBlockIfInChunk(cx + dx, y + 1, cz + dz, baseX, baseZ, COBBLESTONE);
+  }
+  setWorldBlockIfInChunk(cx, y + 1, cz, baseX, baseZ, GLOWSTONE);
+}
+
+function buildIndiaGate(cx: i32, cz: i32, baseX: i32, baseZ: i32, seed: i32): void {
+  let y = getSurfaceHeight(cx, cz, seed);
+  for (let dx = -6; dx <= 6; dx++) for (let dz = -1; dz <= 1; dz++) {
+    for (let dy = 0; dy <= 8; dy++) {
+      let edge = Math.abs(dx) >= 5;
+      let arch = (Math.abs(dx) == 4 && dy >= 6) || (Math.abs(dx) <= 3 && dy == 8);
+      if (edge || arch) setWorldBlockIfInChunk(cx + dx, y + dy, cz + dz, baseX, baseZ, dy == 8 ? GLOWSTONE : BRICK);
+    }
+  }
+  // Clear the ceremonial archway beneath its crown.
+  for (let dx = -3; dx <= 3; dx++) for (let dz = -1; dz <= 1; dz++) for (let dy = 1; dy <= 6; dy++) {
+    setWorldBlockIfInChunk(cx + dx, y + dy, cz + dz, baseX, baseZ, AIR);
+  }
+}
+
+function buildRiverBoat(cx: i32, cz: i32, baseX: i32, baseZ: i32): void {
+  let y = WATER_LEVEL + 1;
+  for (let dz = -3; dz <= 3; dz++) for (let dx = -1; dx <= 1; dx++) {
+    if (Math.abs(dz) == 3 || Math.abs(dx) == 1) setWorldBlockIfInChunk(cx + dx, y, cz + dz, baseX, baseZ, PLANKS);
+  }
+  setWorldBlockIfInChunk(cx, y + 1, cz, baseX, baseZ, WOOD);
+  setWorldBlockIfInChunk(cx, y + 3, cz, baseX, baseZ, WOOD);
+  setWorldBlockIfInChunk(cx + 1, y + 2, cz, baseX, baseZ, LEAVES);
+}
+
+function buildBambooGrove(cx: i32, cz: i32, baseX: i32, baseZ: i32, seed: i32): void {
+  for (let dx = -3; dx <= 3; dx += 2) for (let dz = -3; dz <= 3; dz += 2) {
+    let y = getSurfaceHeight(cx + dx, cz + dz, seed);
+    for (let dy = 1; dy <= 6 + ((dx + dz + 8) % 3); dy++) setWorldBlockIfInChunk(cx + dx, y + dy, cz + dz, baseX, baseZ, dy % 3 == 0 ? LEAVES : WOOD);
+    setWorldBlockIfInChunk(cx + dx + 1, y + 6, cz + dz, baseX, baseZ, LEAVES);
+  }
+}
+
+function buildCastle(cx: i32, cz: i32, baseX: i32, baseZ: i32, seed: i32): void {
+  let y = getSurfaceHeight(cx, cz, seed);
+  // Defensive boundary walls and four towers.
+  for (let dx = -12; dx <= 12; dx++) for (let dz = -12; dz <= 12; dz++) {
+    if (Math.abs(dx) == 12 || Math.abs(dz) == 12) {
+      for (let dy = 0; dy <= 5; dy++) setWorldBlockIfInChunk(cx + dx, y + dy, cz + dz, baseX, baseZ, BRICK);
+    }
+  }
+  for (let tx = -10; tx <= 10; tx += 20) for (let tz = -10; tz <= 10; tz += 20) {
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) for (let dy = 0; dy <= 10; dy++) {
+      if (Math.abs(dx) == 1 || Math.abs(dz) == 1) setWorldBlockIfInChunk(cx + tx + dx, y + dy, cz + tz + dz, baseX, baseZ, OBSIDIAN);
+    }
+    // Cannon barrel and muzzle beacon on each tower roof.
+    setWorldBlockIfInChunk(cx + tx, y + 11, cz + tz, baseX, baseZ, GLOWSTONE);
+    setWorldBlockIfInChunk(cx + tx, y + 11, cz + tz + 2, baseX, baseZ, OBSIDIAN);
+    setWorldBlockIfInChunk(cx + tx, y + 11, cz + tz + 3, baseX, baseZ, OBSIDIAN);
+  }
+  buildBoxStructure(cx - 5, y, cz - 5, cx + 5, y + 8, cz + 5, BRICK, COBBLESTONE, OBSIDIAN, OBSIDIAN, baseX, baseZ);
+}
+
+function buildOreQuarryOutcrop(
+  cx: i32, cz: i32,
+  baseX: i32, baseZ: i32,
+  seed: i32
+): void {
+  if (cx + 3 < baseX || cx - 3 >= baseX + CHUNK_X || cz + 3 < baseZ || cz - 3 >= baseZ + CHUNK_Z) return;
+  let surf = getSurfaceHeight(cx, cz, seed);
+  if (surf <= WATER_LEVEL + 1) return;
+
+  for (let ox = -2; ox <= 2; ox++) {
+    for (let oz = -2; oz <= 2; oz++) {
+      let wx = cx + ox;
+      let wz = cz + oz;
+      if (wx < baseX || wx >= baseX + CHUNK_X || wz < baseZ || wz >= baseZ + CHUNK_Z) continue;
+      let dist = Math.abs(ox) + Math.abs(oz);
+      if (dist > 3) continue;
+      let h = dist <= 1 ? 3 : (dist == 2 ? 2 : 1);
+      for (let dy = 0; dy <= h; dy++) {
+        let roll = rand3_01(wx, surf + dy, wz, seed + 555);
+        let blk: u8 = STONE;
+        if (roll > 0.72) blk = DIAMOND_ORE;
+        else if (roll > 0.36) blk = GOLD_ORE;
+        else if (dy == 0) blk = COBBLESTONE;
+        setWorldBlockIfInChunk(wx, surf + dy, wz, baseX, baseZ, blk);
+      }
+    }
+  }
+  setWorldBlockIfInChunk(cx, surf + 4, cz, baseX, baseZ, GLOWSTONE);
 }
 
 @inline
@@ -493,6 +669,99 @@ export function generateChunk(cx: i32, cz: i32, seed: i32): void {
       }
     }
   }
+
+  // Third pass: Roadside Streetlamps, Village Buildings, Watchtower, Ore Quarries & Cave Beacons
+  for (let lx = 0; lx < CHUNK_X; lx++) {
+    let wx = baseX + lx;
+    let fx = <f64>wx;
+    let roadZ = <i32>Math.round(getRoadCenterZ(fx));
+    let roadH = getRoadHeight(fx, seed);
+    let riverDist = Math.abs(fx - getRiverCenterX(<f64>roadZ));
+
+    // Roadside Glowstone Streetlamps every 14 blocks
+    if (wx % 14 == 0 && riverDist > 7.5) {
+      let lampZ = roadZ - 4;
+      if (lampZ >= baseZ && lampZ < baseZ + CHUNK_Z) {
+        let lz = lampZ - baseZ;
+        setBlock(lx, roadH + 1, lz, BRICK);
+        setBlock(lx, roadH + 2, lz, WOOD);
+        setBlock(lx, roadH + 3, lz, WOOD);
+        setBlock(lx, roadH + 4, lz, GLOWSTONE);
+      }
+    }
+
+    // Scattered Surface Shrubs & Ore Boulders in open world
+    for (let lz = 0; lz < CHUNK_Z; lz++) {
+      let wz = baseZ + lz;
+      let fz = <f64>wz;
+      if (isVillageExclusion(fx, fz)) continue;
+      if (Math.abs(fz - getRoadCenterZ(fx)) < 6.5) continue;
+      if (Math.abs(fx - getRiverCenterX(fz)) < 9.5) continue;
+
+      let surf = getSurfaceHeight(wx, wz, seed);
+      if (surf > WATER_LEVEL + 1 && surf < 64) {
+        let r = rand01(wx, wz, seed + 912);
+        if (r > 0.994 && getBlock(lx, surf + 1, lz) == AIR) {
+          setBlock(lx, surf + 1, lz, r > 0.9975 ? DIAMOND_ORE : GOLD_ORE);
+        } else if (r > 0.978 && r <= 0.985 && getBlock(lx, surf + 1, lz) == AIR) {
+          setBlock(lx, surf + 1, lz, LEAVES);
+        }
+      }
+    }
+  }
+
+  // Starter Village Shop & Trading Hall near spawn (-12..-4, -3..3)
+  let shopY = getSurfaceHeight(-8, 0, seed);
+  buildBoxStructure(-12, shopY, -3, -4, shopY + 4, 3, PLANKS, BRICK, BRICK, WOOD, baseX, baseZ);
+  setWorldBlockIfInChunk(-8, shopY + 5, 0, baseX, baseZ, GLOWSTONE);
+  setWorldBlockIfInChunk(-6, shopY + 1, -1, baseX, baseZ, GOLD_ORE);
+  setWorldBlockIfInChunk(-10, shopY + 1, -1, baseX, baseZ, DIAMOND_ORE);
+  setWorldBlockIfInChunk(-8, shopY + 3, 4, baseX, baseZ, GLOWSTONE);
+
+  // Village Cottages
+  let cotAY = getSurfaceHeight(9, -1, seed);
+  buildBoxStructure(6, cotAY, -4, 12, cotAY + 4, 2, PLANKS, COBBLESTONE, WOOD, WOOD, baseX, baseZ);
+  setWorldBlockIfInChunk(9, cotAY + 3, 0, baseX, baseZ, GLOWSTONE);
+
+  let cotBY = getSurfaceHeight(-11, 17, seed);
+  buildBoxStructure(-14, cotBY, 14, -8, cotBY + 4, 20, COBBLESTONE, BRICK, PLANKS, WOOD, baseX, baseZ);
+  setWorldBlockIfInChunk(-11, cotBY + 3, 17, baseX, baseZ, GLOWSTONE);
+
+  // River Watchtower overlooking the bridge & mountains
+  let twrY = getSurfaceHeight(17, 15, seed);
+  buildBoxStructure(15, twrY, 13, 19, twrY + 9, 17, BRICK, COBBLESTONE, OBSIDIAN, BRICK, baseX, baseZ);
+  setWorldBlockIfInChunk(17, twrY + 10, 15, baseX, baseZ, GLOWSTONE);
+
+  // Landmark route: camps, power poles, the ceremonial India Gate, and a river boat.
+  buildCamp(25, -18, baseX, baseZ, seed);
+  buildCamp(-28, 30, baseX, baseZ, seed);
+  buildCamp(42, 18, baseX, baseZ, seed);
+  buildIndiaGate(30, 4, baseX, baseZ, seed);
+  buildCastle(-42, 10, baseX, baseZ, seed);
+  buildBambooGrove(-20, 28, baseX, baseZ, seed);
+  buildBambooGrove(38, 30, baseX, baseZ, seed);
+  for (let px = -28; px <= 42; px += 14) {
+    let pz = <i32>Math.round(getRoadCenterZ(<f64>px)) - 5;
+    buildUtilityPole(px, pz, baseX, baseZ, seed);
+  }
+  let boatZ = 42;
+  let boatX = <i32>Math.round(getRiverCenterX(<f64>boatZ));
+  buildRiverBoat(boatX, boatZ, baseX, baseZ);
+
+  // Surface Gold & Diamond Ore Quarries near Spawn + Open World so player can mine & buy from Shop!
+  buildOreQuarryOutcrop(-5, -10, baseX, baseZ, seed);
+  buildOreQuarryOutcrop(10, -10, baseX, baseZ, seed);
+  buildOreQuarryOutcrop(-19, 5, baseX, baseZ, seed);
+  buildOreQuarryOutcrop(13, 23, baseX, baseZ, seed);
+  buildOreQuarryOutcrop(38, -8, baseX, baseZ, seed);
+  buildOreQuarryOutcrop(-28, -22, baseX, baseZ, seed);
+
+  // Cave Entrance Beacon Pillars at (52, 28)
+  let caveEntY = getSurfaceHeight(52, 28, seed);
+  for (let py = 0; py <= 6; py++) {
+    setWorldBlockIfInChunk(48, caveEntY + py, 24, baseX, baseZ, py == 6 ? GLOWSTONE : OBSIDIAN);
+    setWorldBlockIfInChunk(56, caveEntY + py, 32, baseX, baseZ, py == 6 ? GLOWSTONE : OBSIDIAN);
+  }
 }
 
 // =========================================================================
@@ -620,7 +889,9 @@ export function meshChunk(cx: i32, cz: i32): void {
 
         let isTrans = (block == WATER || block == LAVA || block == GLASS);
         let isEmissive = (block == GLOWSTONE || block == LAVA);
-        let flags: f32 = block == WATER ? 2.0 : (isEmissive ? 1.0 : 0.0);
+        // Shader material IDs: 1 = glowstone, 2 = flowing water, 3 = lava.
+        // Keeping lava distinct permits animated molten highlights and heat glow.
+        let flags: f32 = block == WATER ? 2.0 : (block == LAVA ? 3.0 : (isEmissive ? 1.0 : 0.0));
 
         // Underground ambient darkening below y=26 unless emissive
         let caveShade: f32 = y < 24 ? 0.65 : (y < 32 ? 0.82 : 1.0);

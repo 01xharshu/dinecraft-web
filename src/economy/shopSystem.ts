@@ -13,7 +13,8 @@ export interface ShopItem {
   tier?: number;
 }
 
-export const GOLD_PER_DIAMOND = 10;
+// A fair two-way exchange keeps early mining useful without making Diamonds rare forever.
+export const GOLD_PER_DIAMOND = 8;
 
 export const SHOP_ITEMS: ShopItem[] = [
   {
@@ -21,7 +22,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     name: 'Voxel Sports Car',
     description: 'Drive on the highway & bridges! Press [F] near car to drive.',
     category: 'vehicles',
-    goldCost: 60,
+    goldCost: 45,
     diamondCost: 0,
     iconKind: 'car',
     carColor: '#e53935',
@@ -33,7 +34,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     description: 'High-speed offroad & road racer (+25% top speed & acceleration).',
     category: 'vehicles',
     goldCost: 0,
-    diamondCost: 10,
+    diamondCost: 8,
     iconKind: 'car',
     carColor: '#00bcd4',
     tier: 2,
@@ -43,7 +44,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     name: 'Auto-Miner Bot',
     description: 'Autonomous voxel miner that harvests nearby ores & stone for Gold/Diamonds.',
     category: 'bots',
-    goldCost: 45,
+    goldCost: 32,
     diamondCost: 0,
     iconKind: 'miner',
     tier: 1,
@@ -54,7 +55,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     description: '2x faster mining laser bot that prioritizes Gold & Diamond veins.',
     category: 'bots',
     goldCost: 0,
-    diamondCost: 8,
+    diamondCost: 6,
     iconKind: 'miner',
     tier: 2,
   },
@@ -63,7 +64,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     name: 'Guardian Laser Drone',
     description: 'Orbits you & shoots cyan lasers at attacking Dragons to protect you!',
     category: 'bots',
-    goldCost: 55,
+    goldCost: 40,
     diamondCost: 0,
     iconKind: 'drone',
     tier: 1,
@@ -74,7 +75,7 @@ export const SHOP_ITEMS: ShopItem[] = [
     description: 'Rapid-fire magenta laser drone with high anti-Dragon damage.',
     category: 'bots',
     goldCost: 0,
-    diamondCost: 12,
+    diamondCost: 9,
     iconKind: 'drone',
     tier: 2,
   },

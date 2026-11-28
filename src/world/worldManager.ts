@@ -316,14 +316,15 @@ export class WorldManager {
   raycast(
     origin: [number, number, number],
     dir: [number, number, number],
-    maxDist = 6.5
+    maxDist = 6.5,
+    minDist = 0.1
   ): RaycastHit | null {
     const step = 0.05;
-    let prevX = Math.floor(origin[0]);
-    let prevY = Math.floor(origin[1]);
-    let prevZ = Math.floor(origin[2]);
+    let prevX = Math.floor(origin[0] + dir[0] * minDist);
+    let prevY = Math.floor(origin[1] + dir[1] * minDist);
+    let prevZ = Math.floor(origin[2] + dir[2] * minDist);
 
-    for (let t = 0.1; t <= maxDist; t += step) {
+    for (let t = minDist; t <= maxDist; t += step) {
       const px = origin[0] + dir[0] * t;
       const py = origin[1] + dir[1] * t;
       const pz = origin[2] + dir[2] * t;

@@ -1,4 +1,4 @@
-import { BLOCK_META, BlockId, SavedCar, SavedDrone, SavedMiner } from '../types';
+import { BLOCK_META, BlockId, SavedCar, SavedDrone, SavedMiner, WeaponType } from '../types';
 import { SoundEngine } from '../audio/soundEngine';
 import { RaycastHit, WorldManager } from '../world/worldManager';
 
@@ -47,6 +47,12 @@ export interface DragonEntity {
   attackCooldown: number;
   aggro: boolean;
   hitFlash: number;
+  /** Current attack target: 'player' or a bot id */
+  targetType: 'player' | 'bot';
+  /** Bot id when targetType === 'bot' */
+  targetBotId: string | null;
+  /** Seconds until dragon re-rolls its target */
+  retargetTimer: number;
 }
 
 export interface AnimalEntity {
@@ -62,6 +68,14 @@ export interface AnimalEntity {
   moving: boolean;
 }
 
+export interface HostileEntity {
+  id: string;
+  kind: 'zombie' | 'green_hulk' | 'red_hulk' | 'blue_hulk';
+  x: number; y: number; z: number; yaw: number;
+  hp: number; maxHp: number; walkPhase: number; attackCooldown: number;
+}
+interface FishEntity { x: number; y: number; z: number; phase: number; color: [number, number, number]; }
+
 export interface NpcBotEntity {
   id: string;
   name: string;
@@ -75,6 +89,10 @@ export interface NpcBotEntity {
   patrolCenter: [number, number];
   patrolTimer: number;
   targetPos: [number, number];
+  /** When > 0 the bot is fleeing from a dragon attack */
+  fleeTimer: number;
+  /** Direction away from the attacking dragon */
+  fleeYaw: number;
 }
 
 interface LaserBeam {
@@ -264,6 +282,43 @@ class MeshBuilder {
   }
 }
 
+export interface PlayerRenderState {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  walkPhase: number;
+  isMoving: boolean;
+  actionSwing: number; // 0..1 when mining/punching
+  heldBlock: BlockId | null;
+  pickaxeLevel: number;
+  armorLevel: number;
+  inCarId: string | null;
+  cameraMode: 'third_back' | 'first' | 'third_front';
+  activeWeapon: WeaponType;
+}
+
+function getBlockPreviewColor(blockId: BlockId): [number, number, number] {
+  switch (blockId) {
+    case BlockId.GRASS: return [0.32, 0.68, 0.24];
+    case BlockId.DIRT: return [0.49, 0.34, 0.21];
+    case BlockId.STONE: return [0.5, 0.52, 0.55];
+    case BlockId.COBBLESTONE: return [0.44, 0.45, 0.48];
+    case BlockId.SAND: return [0.85, 0.78, 0.54];
+    case BlockId.WOOD: return [0.42, 0.28, 0.16];
+    case BlockId.PLANKS: return [0.7, 0.54, 0.32];
+    case BlockId.ROAD: return [0.18, 0.19, 0.22];
+    case BlockId.GLOWSTONE: return [1.0, 0.85, 0.38];
+    case BlockId.OBSIDIAN: return [0.18, 0.11, 0.28];
+    case BlockId.GOLD_ORE: return [0.95, 0.78, 0.18];
+    case BlockId.DIAMOND_ORE: return [0.2, 0.88, 0.94];
+    case BlockId.BRICK: return [0.54, 0.54, 0.56];
+    case BlockId.GLASS: return [0.68, 0.88, 0.96];
+    default: return [0.65, 0.65, 0.68];
+  }
+}
+
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
   const num = parseInt(clean, 16) || 0xe53935;
@@ -277,6 +332,8 @@ export class EntitySystem {
   public dragons: DragonEntity[] = [];
   public animals: AnimalEntity[] = [];
   public bots: NpcBotEntity[] = [];
+  public hostiles: HostileEntity[] = [];
+  private fish: FishEntity[] = [];
 
   private lasers: LaserBeam[] = [];
   private fireballs: Fireball[] = [];
@@ -309,14 +366,28 @@ export class EntitySystem {
     this.lasers = [];
     this.fireballs = [];
     this.particles = [];
+    this.hostiles = [];
+    this.fish = Array.from({ length: 18 }, (_, i) => {
+      const z = 30 + (i % 6) * 4;
+      return { x: this.world.getRiverCenterX(z) + ((i % 3) - 1) * 2, y: 38.45, z, phase: i * .7, color: i % 2 ? [0.95, 0.55, 0.12] : [0.2, 0.75, 0.92] };
+    });
+    const hostileDefs: Array<[HostileEntity['kind'], number, number]> = [
+      ['zombie', 20, -12], ['zombie', -22, 20], ['zombie', 36, 18],
+      ['green_hulk', 44, -16], ['red_hulk', -34, -22], ['blue_hulk', 20, 38],
+    ];
+    hostileDefs.forEach(([kind, x, z], index) => {
+      const giant = kind !== 'zombie';
+      this.hostiles.push({ id: `hostile_${index}`, kind, x, y: this.world.getSurfaceHeight(x, z) + 1, z, yaw: 0, hp: giant ? 180 : 55, maxHp: giant ? 180 : 55, walkPhase: index, attackCooldown: 1.5 });
+    });
 
-    // Spawn Sky Dragons over the mountains and open valley
+    // Spawn Sky Dragons over the mountains, river, and open valley
     this.dragons = [];
     const dragonHomes: Array<[number, number, number]> = [
-      [18, 66, -34],
-      [64, 70, 8],
-      [-32, 68, 42],
-      [35, 72, 65],
+      [24, 65, -26],
+      [64, 69, 8],
+      [-34, 67, 38],
+      [35, 71, 65],
+      [-26, 66, -34],
     ];
     dragonHomes.forEach(([hx, hy, hz], i) => {
       this.dragons.push({
@@ -330,21 +401,24 @@ export class EntitySystem {
         hp: 100,
         maxHp: 100,
         orbitAngle: i * 1.5,
-        orbitRadius: 24 + i * 5,
+        orbitRadius: 22 + i * 4,
         homeX: hx,
         homeZ: hz,
-        attackCooldown: 3.0 + i,
+        attackCooldown: 8.0 + i * 1.5,
         aggro: false,
         hitFlash: 0,
+        targetType: 'player',
+        targetBotId: null,
+        retargetTimer: 5.0 + i * 1.6,
       });
     });
 
-    // Spawn ambient voxel animals across meadows & riverbanks
+    // Spawn lively herds of voxel animals across meadows, village outskirts & riverbanks
     this.animals = [];
     const kinds: Array<AnimalEntity['kind']> = ['cow', 'sheep', 'pig', 'chicken'];
-    for (let i = 0; i < 24; i++) {
-      const ang = (i / 24) * Math.PI * 2;
-      const rad = 14 + (i % 5) * 14;
+    for (let i = 0; i < 44; i++) {
+      const ang = (i / 44) * Math.PI * 2 + (i % 3) * 0.15;
+      const rad = 12 + (i % 7) * 9;
       const ax = Math.cos(ang) * rad;
       const az = Math.sin(ang) * rad;
       const ay = this.world.getSurfaceHeight(ax, az) + 1;
@@ -362,17 +436,23 @@ export class EntitySystem {
       });
     }
 
-    // Spawn Friendly Bot Characters around Spawn, Road Bridge, and Cave Entrance
-    const botDefs: Array<{ name: string; color: [number, number, number]; pos: [number, number] }> = [
-      { name: 'Road Guide Ava', color: [0.2, 0.72, 0.95], pos: [6, this.world.getRoadCenterZ(6)] },
+    // Spawn Friendly Minecraft-style NPC Bots across Village, Shop, Road, Bridge, Cave & Lava-World
+    const botDefs: Array<{ name: string; color: [number, number, number]; pos: [number, number]; isLava?: boolean }> = [
+      { name: 'Shopkeeper Alex', color: [0.95, 0.78, 0.15], pos: [-8, 2] },
+      { name: 'Road Guide Ava', color: [0.2, 0.72, 0.95], pos: [3, this.world.getRoadCenterZ(3) - 2] },
+      { name: 'Village Builder Sam', color: [0.88, 0.42, 0.22], pos: [8, 4] },
+      { name: 'Quarry Miner Steve', color: [0.25, 0.85, 0.42], pos: [-5, -7] },
+      { name: 'Watchtower Guard Eli', color: [0.55, 0.62, 0.75], pos: [16, 12] },
       { name: 'Bridge Guard Kai', color: [0.95, 0.62, 0.15], pos: [28, this.world.getRoadCenterZ(28)] },
+      { name: 'River Fisher Maya', color: [0.18, 0.78, 0.82], pos: [21, -8] },
       { name: 'Cave Scout Rex', color: [0.65, 0.32, 0.92], pos: [49, 25] },
-      { name: 'Trader Leo', color: [0.25, 0.85, 0.42], pos: [-8, this.world.getRoadCenterZ(-8)] },
-      { name: 'Miner Bot Zero', color: [0.95, 0.85, 0.2], pos: [14, this.world.getRoadCenterZ(14) - 4] },
-      { name: 'Lava Explorer Nia', color: [0.95, 0.35, 0.25], pos: [84, 62] },
+      { name: 'Trader Leo', color: [0.25, 0.85, 0.42], pos: [-11, 12] },
+      { name: 'Miner Bot Zero', color: [0.95, 0.85, 0.2], pos: [13, 20] },
+      { name: 'Mountain Ranger Zoe', color: [0.32, 0.68, 0.32], pos: [-24, -18] },
+      { name: 'Lava Explorer Nia', color: [0.95, 0.35, 0.25], pos: [84, 62], isLava: true },
     ];
     this.bots = botDefs.map((b, i) => {
-      const by = i === 5 ? 9.5 : this.world.getSurfaceHeight(b.pos[0], b.pos[1]) + 1;
+      const by = b.isLava ? 9.5 : this.world.getSurfaceHeight(b.pos[0], b.pos[1]) + 1;
       return {
         id: `bot_${i}`,
         name: b.name,
@@ -386,6 +466,8 @@ export class EntitySystem {
         patrolCenter: b.pos,
         patrolTimer: 1 + i,
         targetPos: [b.pos[0] + 3, b.pos[1]],
+        fleeTimer: 0,
+        fleeYaw: 0,
       };
     });
   }
@@ -463,6 +545,22 @@ export class EntitySystem {
     return best;
   }
 
+  damageHostile(eye: [number, number, number], dir: [number, number, number], range: number, damage: number): boolean {
+    let hit: HostileEntity | null = null;
+    let best = range;
+    for (const enemy of this.hostiles) {
+      const vx = enemy.x - eye[0], vy = enemy.y + 1 - eye[1], vz = enemy.z - eye[2];
+      const distance = Math.hypot(vx, vy, vz);
+      if (distance > best) continue;
+      const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / Math.max(distance, 0.01);
+      if (dot > 0.94) { hit = enemy; best = distance; }
+    }
+    if (!hit) return false;
+    hit.hp -= damage;
+    for (let i = 0; i < 7; i++) this.particles.push({ x: hit.x, y: hit.y + 1, z: hit.z, vx: (Math.random() - .5) * 4, vy: Math.random() * 3, vz: (Math.random() - .5) * 4, r: 0.2, g: 0.95, b: 0.25, size: .16, life: .35, emissive: 1 });
+    return true;
+  }
+
   update(
     dt: number,
     time: number,
@@ -482,6 +580,37 @@ export class EntitySystem {
       dragonThreat: false,
       nearestDragonDist: 999,
     };
+
+    for (const fish of this.fish) {
+      fish.phase += dt * 1.7;
+      fish.z += Math.sin(fish.phase) * dt * 0.8;
+      fish.x = this.world.getRiverCenterX(fish.z) + Math.sin(fish.phase * 0.7) * 2.4;
+    }
+
+    // Hostile mobs: zombies shuffle while color-coded giants lumber toward the player.
+    for (let i = this.hostiles.length - 1; i >= 0; i--) {
+      const enemy = this.hostiles[i];
+      if (enemy.hp <= 0) {
+        res.goldEarned += enemy.kind === 'zombie' ? 10 : 38;
+        res.diamondsEarned += enemy.kind === 'zombie' ? 0 : 1;
+        this.hostiles.splice(i, 1);
+        continue;
+      }
+      const dx = playerX - enemy.x, dz = playerZ - enemy.z;
+      const distance = Math.hypot(dx, dz);
+      enemy.walkPhase += dt * (enemy.kind === 'zombie' ? 5 : 3.4);
+      enemy.attackCooldown -= dt;
+      if (isPlaying && distance < 34 && distance > 2.3) {
+        enemy.yaw = Math.atan2(dx, dz);
+        const speed = enemy.kind === 'zombie' ? 2.15 : 2.7;
+        enemy.x += (dx / distance) * speed * dt;
+        enemy.z += (dz / distance) * speed * dt;
+        enemy.y = this.findEntitySupportY(enemy.x, enemy.y + 1.5, enemy.z, 2) ?? enemy.y;
+      } else if (isPlaying && distance <= 2.3 && enemy.attackCooldown <= 0) {
+        res.playerDamage += enemy.kind === 'zombie' ? 6 : 14;
+        enemy.attackCooldown = enemy.kind === 'zombie' ? 1.2 : 1.8;
+      }
+    }
 
     // 1. Update Cars
     for (const car of this.cars) {
@@ -702,7 +831,7 @@ export class EntitySystem {
       }
     });
 
-    // 4. Update Dragons (fly in sky, swoop & attack player!)
+    // 4. Update Dragons (fly in sky, swoop & attack player or bots!)
     for (let i = this.dragons.length - 1; i >= 0; i--) {
       const dr = this.dragons[i];
       if (dr.hp <= 0) {
@@ -732,16 +861,56 @@ export class EntitySystem {
       const distToPlayer = Math.hypot(playerX - dr.x, playerY - dr.y, playerZ - dr.z);
       if (distToPlayer < res.nearestDragonDist) res.nearestDragonDist = distToPlayer;
 
-      const playerOnSurface = playerY > 25;
-      dr.aggro = isPlaying && playerOnSurface && distToPlayer < 52;
+      // Dragons take short, unpredictable hunting passes rather than permanently
+      // locking onto the player. A pass can target any valid nearby character.
+      dr.retargetTimer -= dt;
+      if (dr.retargetTimer <= 0) {
+        dr.retargetTimer = 7.0 + Math.random() * 8.0;
+        const candidates: Array<{ type: 'player' | 'bot'; id: string | null }> = [];
+        if (isPlaying && playerY > 25 && distToPlayer < 60) {
+          candidates.push({ type: 'player', id: null });
+        }
+        const nearbyBots = this.bots.filter(b =>
+          b.y > 25 && Math.hypot(b.x - dr.x, b.z - dr.z) < 55
+        );
+        for (const bot of nearbyBots) candidates.push({ type: 'bot', id: bot.id });
+        const chosen = candidates.length > 0 && Math.random() < 0.48
+          ? candidates[Math.floor(Math.random() * candidates.length)]
+          : null;
+        dr.aggro = chosen !== null;
+        dr.targetType = chosen?.type || 'player';
+        dr.targetBotId = chosen?.id || null;
+      }
 
-      if (dr.aggro) {
+      // Resolve the actual target position
+      let targetTX = playerX;
+      let targetTY = playerY;
+      let targetTZ = playerZ;
+      let targetValid = dr.aggro && isPlaying;
+
+      if (dr.targetType === 'bot' && dr.targetBotId) {
+        const tBot = this.bots.find(b => b.id === dr.targetBotId);
+        if (tBot && tBot.y > 25 && Math.hypot(tBot.x - dr.x, tBot.z - dr.z) < 60) {
+          targetTX = tBot.x;
+          targetTY = tBot.y;
+          targetTZ = tBot.z;
+          targetValid = isPlaying && dr.aggro;
+        } else {
+          // Bot too far or in lava world — fallback to player
+          dr.targetType = 'player';
+          dr.targetBotId = null;
+          dr.aggro = false;
+          targetValid = false;
+        }
+      }
+
+      if (targetValid) {
         res.dragonThreat = true;
-        // Swoop & circle around player
+        // Swoop & circle around target
         dr.orbitAngle += dt * 0.65;
-        const tx = playerX + Math.cos(dr.orbitAngle) * 18;
-        const tz = playerZ + Math.sin(dr.orbitAngle) * 18;
-        const ty = Math.max(playerY + 9, this.world.getSurfaceHeight(tx, tz) + 12);
+        const tx = targetTX + Math.cos(dr.orbitAngle) * 18;
+        const tz = targetTZ + Math.sin(dr.orbitAngle) * 18;
+        const ty = Math.max(targetTY + 9, this.world.getSurfaceHeight(tx, tz) + 12);
 
         const vx = tx - dr.x;
         const vy = ty - dr.y;
@@ -751,13 +920,14 @@ export class EntitySystem {
         dr.x += (vx / len) * speed * dt;
         dr.y += (vy / len) * speed * dt;
         dr.z += (vz / len) * speed * dt;
-        dr.yaw = Math.atan2(playerX - dr.x, playerZ - dr.z);
+        dr.yaw = Math.atan2(targetTX - dr.x, targetTZ - dr.z);
 
-        if (dr.attackCooldown <= 0 && distToPlayer < 42) {
-          dr.attackCooldown = 2.6 + Math.random() * 1.4;
-          const fx = playerX - dr.x;
-          const fy = playerY + 1.0 - dr.y;
-          const fz = playerZ - dr.z;
+        const distToTarget = Math.hypot(targetTX - dr.x, targetTY - dr.y, targetTZ - dr.z);
+        if (dr.attackCooldown <= 0 && distToTarget < 36 && Math.random() < 0.65) {
+          dr.attackCooldown = 8.0 + Math.random() * 7.0;
+          const fx = targetTX - dr.x;
+          const fy = targetTY + 1.0 - dr.y;
+          const fz = targetTZ - dr.z;
           const fl = Math.hypot(fx, fy, fz) || 1;
           this.fireballs.push({
             x: dr.x, y: dr.y - 0.5, z: dr.z,
@@ -797,12 +967,13 @@ export class EntitySystem {
           id: `dragon_${Date.now()}`,
           x: hx, y: 74, z: hz, yaw: ang + Math.PI, pitch: 0, wingPhase: 0,
           hp: 100, maxHp: 100, orbitAngle: ang, orbitRadius: 24,
-          homeX: hx, homeZ: hz, attackCooldown: 4, aggro: false, hitFlash: 0,
+          homeX: hx, homeZ: hz, attackCooldown: 8, aggro: false, hitFlash: 0,
+          targetType: 'player', targetBotId: null, retargetTimer: 5 + Math.random() * 5,
         });
       }
     }
 
-    // 5. Update Dragon Fireballs
+    // 5. Update Dragon Fireballs (hit player AND bots!)
     for (let i = this.fireballs.length - 1; i >= 0; i--) {
       const fb = this.fireballs[i];
       fb.life -= dt;
@@ -820,12 +991,44 @@ export class EntitySystem {
 
       const dPlayer = Math.hypot(fb.x - playerX, fb.y - (playerY + 1.0), fb.z - playerZ);
       const hitBlock = this.world.isSolidAt(fb.x, fb.y, fb.z);
+
+      // Check fireball hit on player
       if (dPlayer < 1.8) {
         res.playerDamage += 14;
         this.sound.playExplosion();
         this.fireballs.splice(i, 1);
         continue;
       }
+
+      // Check fireball hit on NPC bots — make them flinch and flee
+      let hitBot = false;
+      for (const bot of this.bots) {
+        const dBot = Math.hypot(fb.x - bot.x, fb.y - (bot.y + 1.0), fb.z - bot.z);
+        if (dBot < 2.0) {
+          hitBot = true;
+          this.sound.playExplosion();
+          // Spawn hit particles on the bot
+          for (let p = 0; p < 8; p++) {
+            this.particles.push({
+              x: bot.x, y: bot.y + 1.0, z: bot.z,
+              vx: (Math.random() - 0.5) * 5,
+              vy: 1.5 + Math.random() * 3,
+              vz: (Math.random() - 0.5) * 5,
+              r: 1.0, g: 0.5, b: 0.15, size: 0.2, life: 0.4, emissive: 1,
+            });
+          }
+          // Bot flinches: spike walk phase and start fleeing away from fireball
+          bot.walkPhase += 4.0;
+          bot.fleeTimer = 2.5 + Math.random() * 1.5;
+          bot.fleeYaw = Math.atan2(bot.x - fb.x, bot.z - fb.z);
+          break;
+        }
+      }
+      if (hitBot) {
+        this.fireballs.splice(i, 1);
+        continue;
+      }
+
       if (hitBlock || fb.life <= 0) {
         if (hitBlock && dPlayer < 3.5) {
           res.playerDamage += 7;
@@ -858,8 +1061,40 @@ export class EntitySystem {
       }
     }
 
-    // 7. Update Friendly NPC Bots
+    // 7. Update Friendly NPC Bots (patrol, face player, flee from dragons)
     for (const bot of this.bots) {
+      // --- Dragon awareness: flee if any dragon is targeting this bot ---
+      let dragonTargeting = false;
+      for (const dr of this.dragons) {
+        if (dr.targetType === 'bot' && dr.targetBotId === bot.id && dr.aggro) {
+          dragonTargeting = true;
+          // Flee away from the dragon
+          bot.fleeYaw = Math.atan2(bot.x - dr.x, bot.z - dr.z);
+          bot.fleeTimer = Math.max(bot.fleeTimer, 1.5);
+          break;
+        }
+      }
+
+      // Active flee behavior
+      if (bot.fleeTimer > 0) {
+        bot.fleeTimer -= dt;
+        bot.yaw = bot.fleeYaw;
+        bot.walkPhase += dt * 12; // Run animation (faster)
+        const fleeSpeed = 5.0;
+        const nx = bot.x + Math.sin(bot.fleeYaw) * fleeSpeed * dt;
+        const nz = bot.z + Math.cos(bot.fleeYaw) * fleeSpeed * dt;
+        const sy = this.findEntitySupportY(nx, bot.y + 1.3, nz, 1.8);
+        if (sy !== null && sy <= bot.y + 1.2) {
+          bot.x = nx;
+          bot.z = nz;
+          bot.y = sy;
+        } else {
+          // Can't flee that way — turn around
+          bot.fleeYaw += Math.PI * 0.6;
+        }
+        continue; // Skip normal patrol while fleeing
+      }
+
       const distPlayer = Math.hypot(playerX - bot.x, playerZ - bot.z);
       if (distPlayer < 5.5) {
         // Turn and face player warmly
@@ -937,11 +1172,224 @@ export class EntitySystem {
     return null;
   }
 
+  private addMinecraftCharacter(
+    m: MeshBuilder,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    headPitch: number,
+    walkPhase: number,
+    isMoving: boolean,
+    actionSwing: number,
+    shirtColor: [number, number, number],
+    pantsColor: [number, number, number],
+    hairColor: [number, number, number],
+    skinColor: [number, number, number],
+    eyeColor: [number, number, number],
+    armorLevel = 1,
+    heldBlock: BlockId | null = null,
+    pickaxeLevel = 1,
+    sitting = false,
+    weapon: WeaponType = 'pickaxe'
+  ): void {
+    const cos = Math.cos(yaw);
+    const sin = Math.sin(yaw);
+    const toW = (lx: number, ly: number, lz: number): [number, number, number] => [
+      x + lx * cos + lz * sin,
+      y + ly,
+      z - lx * sin + lz * cos,
+    ];
+
+    const legSwing = sitting ? -1.15 : (isMoving ? Math.sin(walkPhase) * 0.65 : 0);
+    const leftArmSwing = sitting ? -0.65 : (isMoving ? -Math.sin(walkPhase) * 0.6 : 0);
+    const rightArmBase = sitting ? -0.65 : (isMoving ? Math.sin(walkPhase) * 0.6 : 0);
+    const rightArmSwing = rightArmBase - Math.sin(actionSwing * Math.PI) * 1.15;
+
+    // 1. Legs (pivot at hip y = 0.72)
+    for (const side of [-1, 1]) {
+      const lx = side * 0.13;
+      const swing = side === -1 ? legSwing : -legSwing;
+      const hipY = sitting ? 0.56 : 0.72;
+      const legLen = 0.72;
+      const cx = lx;
+      const cy = hipY - Math.cos(swing) * (legLen * 0.5);
+      const cz = Math.sin(swing) * (legLen * 0.5);
+      const lp = toW(cx, cy, cz);
+      m.addBox(lp[0], lp[1], lp[2], 0.23, legLen, 0.24, yaw, pantsColor[0], pantsColor[1], pantsColor[2], 0, swing);
+
+      // Boots at lower leg
+      const bx = lx;
+      const by = hipY - Math.cos(swing) * (legLen * 0.85);
+      const bz = Math.sin(swing) * (legLen * 0.85);
+      const bp = toW(bx, by, bz);
+      m.addBox(bp[0], bp[1], bp[2], 0.245, 0.16, 0.255, yaw, 0.18, 0.16, 0.15, 0, swing);
+    }
+
+    // 2. Torso (center y = 1.08, height 0.72, width 0.5, depth 0.26)
+    const torsoY = sitting ? 0.92 : 1.08;
+    const tp = toW(0, torsoY, 0);
+    m.addBox(tp[0], tp[1], tp[2], 0.5, 0.72, 0.26, yaw, shirtColor[0], shirtColor[1], shirtColor[2]);
+
+    // Small layered details make the blocky silhouette read as a dressed character.
+    const belt = toW(0, torsoY - 0.27, 0);
+    m.addBox(belt[0], belt[1], belt[2], 0.515, 0.075, 0.275, yaw, 0.12, 0.1, 0.09);
+    const collar = toW(0, torsoY + 0.29, 0.145);
+    m.addBox(collar[0], collar[1], collar[2], 0.34, 0.08, 0.035, yaw, 0.9, 0.9, 0.92);
+
+    // Armor Chestplate Overlay if upgraded
+    if (armorLevel > 1) {
+      const ac: [number, number, number] = armorLevel >= 3 ? [0.22, 0.14, 0.36] : [0.18, 0.82, 0.9];
+      m.addBox(tp[0], tp[1] + 0.04, tp[2], 0.54, 0.56, 0.3, yaw, ac[0], ac[1], ac[2]);
+    }
+
+    // 3. Arms (pivot at shoulder y = 1.38)
+    const shoulderY = torsoY + 0.30;
+    for (const side of [-1, 1]) {
+      const lx = side * 0.37;
+      const swing = side === -1 ? leftArmSwing : rightArmSwing;
+      const armLen = 0.68;
+      // Upper sleeve
+      const sx = lx;
+      const sy = shoulderY - Math.cos(swing) * 0.16;
+      const sz = Math.sin(swing) * 0.16;
+      const sp = toW(sx, sy, sz);
+      m.addBox(sp[0], sp[1], sp[2], 0.22, 0.30, 0.22, yaw, shirtColor[0], shirtColor[1], shirtColor[2], 0, swing);
+
+      // Lower forearm (skin)
+      const fx = lx;
+      const fy = shoulderY - Math.cos(swing) * (armLen * 0.68);
+      const fz = Math.sin(swing) * (armLen * 0.68);
+      const fp = toW(fx, fy, fz);
+      m.addBox(fp[0], fp[1], fp[2], 0.21, 0.38, 0.21, yaw, skinColor[0], skinColor[1], skinColor[2], 0, swing);
+
+      // Cuffs visually connect the sleeves and forearms.
+      const cuff = toW(lx, shoulderY - Math.cos(swing) * 0.33, Math.sin(swing) * 0.33);
+      m.addBox(cuff[0], cuff[1], cuff[2], 0.225, 0.07, 0.225, yaw, shirtColor[0] * 0.7, shirtColor[1] * 0.7, shirtColor[2] * 0.7, 0, swing);
+
+      // Held item in Right Hand (side === 1)
+      if (side === 1 && !sitting) {
+        const hx = lx;
+        const hy = shoulderY - Math.cos(swing) * 0.66;
+        const hz = Math.sin(swing) * 0.66 + 0.22;
+        const hp = toW(hx, hy, hz);
+        if (heldBlock !== null && weapon === 'pickaxe') {
+          const [br, bg, bb] = getBlockPreviewColor(heldBlock);
+          const em = heldBlock === BlockId.GLOWSTONE ? 1 : 0;
+          m.addBox(hp[0], hp[1], hp[2], 0.24, 0.24, 0.24, yaw, br, bg, bb, em, swing * 0.5);
+        } else if (weapon === 'axe') {
+          // A chunky double-sided axe: wood handle plus a bright steel head.
+          m.addBox(hp[0], hp[1] + 0.04, hp[2], 0.07, 0.54, 0.07, yaw, 0.42, 0.23, 0.1, 0, swing + 0.55);
+          const axeHead = toW(hx, hy + 0.22, hz + 0.13);
+          m.addBox(axeHead[0], axeHead[1], axeHead[2], 0.42, 0.18, 0.1, yaw, 0.62, 0.72, 0.8, 0, swing + 0.55);
+        } else if (weapon === 'slingshot') {
+          m.addBox(hp[0], hp[1], hp[2], 0.055, 0.5, 0.055, yaw, 0.36, 0.18, 0.08, 0, swing);
+          const fork = toW(hx + 0.16, hy + 0.18, hz + 0.1);
+          m.addBox(fork[0], fork[1], fork[2], 0.34, 0.055, 0.055, yaw, 0.36, 0.18, 0.08, 0, swing);
+        } else if (weapon === 'machine_gun' || weapon === 'shotgun' || weapon === 'mp5' || weapon === 'ak47') {
+          // Voxel machine gun with a dark receiver, glowing sight, and twin barrels.
+          const body = toW(hx, hy + 0.1, hz + 0.14);
+          const gunColor: [number, number, number] = weapon === 'ak47' ? [0.38, 0.2, 0.08] : weapon === 'shotgun' ? [0.28, 0.16, 0.08] : weapon === 'mp5' ? [0.1, 0.22, 0.26] : [0.12, 0.16, 0.22];
+          m.addBox(body[0], body[1], body[2], weapon === 'shotgun' ? 0.23 : 0.2, 0.18, weapon === 'shotgun' ? 0.78 : 0.58, yaw, gunColor[0], gunColor[1], gunColor[2], 0, swing * 0.25);
+          const sight = toW(hx, hy + 0.22, hz + 0.2);
+          m.addBox(sight[0], sight[1], sight[2], 0.08, 0.06, 0.15, yaw, 0.15, 0.9, 1.0, 1);
+          for (const bx of [-0.055, 0.055]) {
+            const barrel = toW(hx + bx, hy + 0.1, hz + 0.48);
+            m.addBox(barrel[0], barrel[1], barrel[2], 0.045, 0.045, 0.42, yaw, 0.26, 0.3, 0.34, 0, swing * 0.25);
+          }
+        } else {
+          // Voxel Pickaxe in hand
+          const headCol: [number, number, number] = pickaxeLevel >= 2 ? [0.18, 0.9, 0.96] : [0.68, 0.72, 0.78];
+          m.addBox(hp[0], hp[1] + 0.08, hp[2], 0.06, 0.42, 0.06, yaw, 0.52, 0.34, 0.18, 0, swing + 0.6);
+          const tip = toW(hx, hy + 0.22, hz + 0.12);
+          m.addBox(tip[0], tip[1], tip[2], 0.08, 0.1, 0.34, yaw, headCol[0], headCol[1], headCol[2], 0, swing + 0.6);
+        }
+      }
+    }
+
+    // 4. Head (center y = torsoY + 0.61, 0.48 x 0.48 x 0.48)
+    const headY = torsoY + 0.61;
+    const hp = toW(0, headY, 0);
+    const hpitch = sitting ? 0 : Math.max(-0.5, Math.min(0.5, -headPitch * 0.6));
+    m.addBox(hp[0], hp[1], hp[2], 0.48, 0.48, 0.48, yaw, skinColor[0], skinColor[1], skinColor[2], 0, hpitch);
+
+    // Hair cap (top + back)
+    const hairTop = toW(0, headY + 0.20, -0.02);
+    m.addBox(hairTop[0], hairTop[1], hairTop[2], 0.5, 0.12, 0.5, yaw, hairColor[0], hairColor[1], hairColor[2], 0, hpitch);
+    const hairBack = toW(0, headY + 0.04, -0.22);
+    m.addBox(hairBack[0], hairBack[1], hairBack[2], 0.49, 0.36, 0.08, yaw, hairColor[0], hairColor[1], hairColor[2], 0, hpitch);
+    for (const hx of [-0.12, 0, 0.12]) {
+      const fringe = toW(hx, headY + 0.14, 0.235);
+      m.addBox(fringe[0], fringe[1], fringe[2], 0.105, 0.17, 0.025, yaw, hairColor[0], hairColor[1], hairColor[2], 0, hpitch);
+    }
+
+    // Eyes (white sclera + iris) & Mouth on +Z face
+    for (const ex of [-0.11, 0.11]) {
+      const ew = toW(ex, headY + 0.02, 0.245);
+      m.addBox(ew[0], ew[1], ew[2], 0.09, 0.06, 0.02, yaw, 0.96, 0.96, 0.98);
+      const ep = toW(ex * 0.9, headY + 0.02, 0.252);
+      m.addBox(ep[0], ep[1], ep[2], 0.05, 0.06, 0.02, yaw, eyeColor[0], eyeColor[1], eyeColor[2]);
+      const pupil = toW(ex * 0.9, headY + 0.02, 0.264);
+      m.addBox(pupil[0], pupil[1], pupil[2], 0.022, 0.042, 0.012, yaw, 0.03, 0.04, 0.06);
+    }
+    const mouth = toW(0, headY - 0.11, 0.245);
+    m.addBox(mouth[0], mouth[1], mouth[2], 0.14, 0.04, 0.02, yaw, 0.48, 0.28, 0.2);
+  }
+
+  private addFirstPersonArm(
+    m: MeshBuilder,
+    camPos: [number, number, number],
+    player: PlayerRenderState
+  ): void {
+    // Position classic Minecraft blocky arm in front-right of camera view
+    const yaw = player.yaw;
+    const pitch = player.pitch;
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+    const cosP = Math.cos(pitch), sinP = Math.sin(pitch);
+
+    const bobX = player.isMoving ? Math.cos(player.walkPhase) * 0.025 : 0;
+    const bobY = player.isMoving ? Math.abs(Math.sin(player.walkPhase)) * 0.025 : 0;
+    const swing = Math.sin(player.actionSwing * Math.PI) * 0.55;
+
+    // Forward, Right, Up basis vectors
+    const fwd: [number, number, number] = [sinY * cosP, sinP, cosY * cosP];
+    const right: [number, number, number] = [-cosY, 0, sinY];
+    const up: [number, number, number] = [-sinY * sinP, cosP, -cosY * sinP];
+
+    const place = (f: number, r: number, u: number): [number, number, number] => [
+      camPos[0] + fwd[0] * f + right[0] * r + up[0] * u,
+      camPos[1] + fwd[1] * f + right[1] * r + up[1] * u,
+      camPos[2] + fwd[2] * f + right[2] * r + up[2] * u,
+    ];
+
+    const armP = place(0.55 + swing * 0.12, 0.38 + bobX, -0.32 - bobY - swing * 0.18);
+    m.addBox(armP[0], armP[1], armP[2], 0.16, 0.16, 0.45, yaw, 0.88, 0.70, 0.56, 0, -pitch + 0.35 + swing);
+
+    if (player.heldBlock !== null && player.activeWeapon === 'pickaxe') {
+      const itemP = place(0.66 + swing * 0.15, 0.34 + bobX, -0.22 - bobY - swing * 0.18);
+      const [br, bg, bb] = getBlockPreviewColor(player.heldBlock);
+      const em = player.heldBlock === BlockId.GLOWSTONE ? 1 : 0;
+      m.addBox(itemP[0], itemP[1], itemP[2], 0.2, 0.2, 0.2, yaw + 0.4, br, bg, bb, em, -pitch + swing);
+    }
+    if (player.activeWeapon === 'axe') {
+      const handle = place(0.67, 0.34 + bobX, -0.2 - bobY);
+      m.addBox(handle[0], handle[1], handle[2], 0.065, 0.48, 0.065, yaw, 0.42, 0.23, 0.1, 0, -pitch + 0.8 + swing);
+      const head = place(0.72, 0.34 + bobX, -0.02 - bobY);
+      m.addBox(head[0], head[1], head[2], 0.4, 0.16, 0.1, yaw, 0.64, 0.74, 0.82, 0, -pitch + 0.8 + swing);
+    } else if (player.activeWeapon === 'machine_gun' || player.activeWeapon === 'shotgun' || player.activeWeapon === 'mp5' || player.activeWeapon === 'ak47') {
+      const gun = place(0.75 + swing * 0.12, 0.35 + bobX, -0.22 - bobY);
+      const gunColor: [number, number, number] = player.activeWeapon === 'ak47' ? [0.38, 0.2, 0.08] : player.activeWeapon === 'shotgun' ? [0.28, 0.16, 0.08] : player.activeWeapon === 'mp5' ? [0.1, 0.22, 0.26] : [0.1, 0.14, 0.2];
+      m.addBox(gun[0], gun[1], gun[2], player.activeWeapon === 'shotgun' ? 0.23 : 0.2, 0.16, player.activeWeapon === 'shotgun' ? 0.9 : 0.7, yaw, gunColor[0], gunColor[1], gunColor[2], 0, -pitch + swing * 0.2);
+      const sight = place(0.88, 0.35 + bobX, -0.11 - bobY);
+      m.addBox(sight[0], sight[1], sight[2], 0.06, 0.06, 0.16, yaw, 0.12, 0.9, 1, 1, -pitch);
+    }
+  }
+
   buildRenderMesh(
     targetHit: RaycastHit | null,
     miningProgress: number,
-    activeCarId: string | null,
-    firstPersonDriving: boolean
+    playerState: PlayerRenderState | null,
+    camPos: [number, number, number]
   ): { data: Float32Array; vertexCount: number } {
     const m = this.mesh;
     m.reset();
@@ -951,11 +1399,59 @@ export class EntitySystem {
       m.addOutlineBox(targetHit.x, targetHit.y, targetHit.z, miningProgress);
     }
 
+    // Main Player Minecraft Character (visible in 3rd-person or inside Car, or 1st-person arm!)
+    if (playerState) {
+      if (playerState.inCarId) {
+        this.addMinecraftCharacter(
+          m,
+          playerState.x,
+          playerState.y - 0.18,
+          playerState.z,
+          playerState.yaw,
+          playerState.pitch,
+          0,
+          false,
+          0,
+          [0.08, 0.68, 0.74], // Classic Steve cyan shirt
+          [0.2, 0.24, 0.58],  // Indigo pants
+          [0.24, 0.14, 0.08], // Brown hair
+          [0.88, 0.70, 0.56], // Skin
+          [0.16, 0.28, 0.65], // Blue eyes
+          playerState.armorLevel,
+          null,
+          playerState.pickaxeLevel,
+          true,
+          playerState.activeWeapon
+        );
+      } else if (playerState.cameraMode === 'first') {
+        this.addFirstPersonArm(m, camPos, playerState);
+      } else {
+        this.addMinecraftCharacter(
+          m,
+          playerState.x,
+          playerState.y,
+          playerState.z,
+          playerState.yaw,
+          playerState.pitch,
+          playerState.walkPhase,
+          playerState.isMoving,
+          playerState.actionSwing,
+          [0.08, 0.68, 0.74], // Classic Steve cyan shirt
+          [0.2, 0.24, 0.58],  // Indigo pants
+          [0.24, 0.14, 0.08], // Brown hair
+          [0.88, 0.70, 0.56], // Skin
+          [0.16, 0.28, 0.65], // Blue eyes
+          playerState.armorLevel,
+          playerState.heldBlock,
+          playerState.pickaxeLevel,
+          false,
+          playerState.activeWeapon
+        );
+      }
+    }
+
     // Cars
     for (const car of this.cars) {
-      if (car.id === activeCarId && firstPersonDriving) {
-        // Still render hood in front if 1st person, or skip body to prevent camera clipping
-      }
       const [cr, cg, cb] = hexToRgb(car.color);
       const yaw = car.yaw;
       const cos = Math.cos(yaw), sin = Math.sin(yaw);
@@ -1063,6 +1559,21 @@ export class EntitySystem {
     }
 
     // Animals
+    // Hostile zombies and giant variants use a strong voxel silhouette for readable combat.
+    for (const enemy of this.hostiles) {
+      const giant = enemy.kind !== 'zombie';
+      const scale = giant ? 1.75 : 1;
+      const col: [number, number, number] = enemy.kind === 'red_hulk' ? [0.88, 0.12, 0.12] : enemy.kind === 'blue_hulk' ? [0.12, 0.34, 0.92] : [0.18, 0.72, 0.2];
+      const swing = Math.sin(enemy.walkPhase) * 0.45;
+      m.addBox(enemy.x, enemy.y + 1.05 * scale, enemy.z, 0.62 * scale, 0.9 * scale, 0.34 * scale, enemy.yaw, col[0], col[1], col[2]);
+      m.addBox(enemy.x, enemy.y + 1.78 * scale, enemy.z, 0.56 * scale, 0.55 * scale, 0.54 * scale, enemy.yaw, 0.36, 0.7, 0.32);
+      for (const side of [-1, 1]) {
+        m.addBox(enemy.x + side * 0.2 * scale, enemy.y + 0.38 * scale, enemy.z, 0.21 * scale, 0.7 * scale, 0.22 * scale, enemy.yaw, 0.16, 0.25, 0.42, 0, side * swing);
+        m.addBox(enemy.x + side * 0.48 * scale, enemy.y + 1.15 * scale, enemy.z, 0.22 * scale, 0.72 * scale, 0.22 * scale, enemy.yaw, col[0], col[1], col[2], 0, -side * swing);
+      }
+      m.addBox(enemy.x, enemy.y + 1.86 * scale, enemy.z + 0.28 * scale, 0.36 * scale, 0.11 * scale, 0.04 * scale, enemy.yaw, 1, 0.2, 0.15, 1);
+    }
+
     for (const a of this.animals) {
       const legSwing = a.moving ? Math.sin(a.walkPhase) * 0.14 : 0;
       if (a.kind === 'cow') {
@@ -1085,19 +1596,52 @@ export class EntitySystem {
       }
     }
 
-    // Friendly NPC Bots
-    for (const bot of this.bots) {
+    // Schools of bright fish travel the river surface near the boat landmark.
+    for (const fish of this.fish) {
+      const yaw = Math.cos(fish.phase) >= 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+      m.addBox(fish.x, fish.y, fish.z, 0.22, 0.13, 0.5, yaw, fish.color[0], fish.color[1], fish.color[2]);
+      m.addBox(fish.x, fish.y, fish.z - 0.3, 0.42, 0.12, 0.08, yaw, fish.color[0] * .8, fish.color[1] * .8, fish.color[2] * .8);
+    }
+
+    // Friendly NPC Bots (Full Minecraft-style characters)
+    for (let bi = 0; bi < this.bots.length; bi++) {
+      const bot = this.bots[bi];
       const [r, g, b] = bot.roleColor;
-      const swing = Math.sin(bot.walkPhase) * 0.22;
-      // Legs
-      m.addBox(bot.x - 0.14, bot.y + 0.36, bot.z, 0.22, 0.72, 0.24, bot.yaw, 0.22, 0.26, 0.42, 0, swing);
-      m.addBox(bot.x + 0.14, bot.y + 0.36, bot.z, 0.22, 0.72, 0.24, bot.yaw, 0.22, 0.26, 0.42, 0, -swing);
-      // Torso
-      m.addBox(bot.x, bot.y + 1.05, bot.z, 0.54, 0.7, 0.3, bot.yaw, r, g, b);
-      // Head
-      m.addBox(bot.x, bot.y + 1.65, bot.z, 0.48, 0.48, 0.48, bot.yaw, 0.9, 0.72, 0.58);
+      const hairColors: Array<[number, number, number]> = [
+        [0.45, 0.24, 0.1],
+        [0.14, 0.12, 0.14],
+        [0.72, 0.54, 0.22],
+        [0.28, 0.16, 0.08],
+      ];
+      this.addMinecraftCharacter(
+        m,
+        bot.x,
+        bot.y,
+        bot.z,
+        bot.yaw,
+        0,
+        bot.walkPhase,
+        true,
+        0,
+        [r, g, b],
+        [0.2, 0.22, 0.34],
+        hairColors[bi % hairColors.length],
+        [0.9, 0.72, 0.58],
+        [0.14, 0.38, 0.22],
+        1,
+        bi % 2 === 0 ? BlockId.GOLD_ORE : null,
+        1,
+        false
+      );
+      // Role packs make each villager read as a working world character, not a prop.
+      const packColor: [number, number, number] = bi % 3 === 0 ? [0.56, 0.3, 0.1] : bi % 3 === 1 ? [0.18, 0.26, 0.38] : [0.26, 0.38, 0.18];
+      const backX = bot.x - Math.sin(bot.yaw) * 0.2;
+      const backZ = bot.z - Math.cos(bot.yaw) * 0.2;
+      m.addBox(backX, bot.y + 1.12, backZ, 0.38, 0.46, 0.13, bot.yaw, packColor[0], packColor[1], packColor[2]);
+      m.addBox(backX, bot.y + 1.12, backZ, 0.16, 0.16, 0.145, bot.yaw, 0.96, 0.72, 0.16, 1);
+
       // Friendly floating beacon gem above NPC bot
-      m.addBox(bot.x, bot.y + 2.25, bot.z, 0.22, 0.22, 0.22, bot.yaw + swing, r, g, b, 1);
+      m.addBox(bot.x, bot.y + 2.32, bot.z, 0.22, 0.22, 0.22, bot.yaw + bot.walkPhase * 0.4, r, g, b, 1);
     }
 
     // Laser Beams
