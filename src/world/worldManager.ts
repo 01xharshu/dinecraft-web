@@ -1,6 +1,6 @@
 import { BLOCK_META, BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z } from '../types';
 import { WasmWorldEngine } from '../wasm/wasmBridge';
-import { ChunkGpuBuffers, WebGPURenderer } from '../render/webgpuRenderer';
+import { ChunkGpuBuffers, RenderChunkEntry, WebGPURenderer } from '../render/webgpuRenderer';
 
 export interface RaycastHit {
   x: number;
@@ -23,20 +23,42 @@ interface ChunkEntry {
 
 export class WorldManager {
   public seed = 133742;
-  private chunks = new Map<string, ChunkEntry>();
-  private deltas = new Map<string, BlockId>(); // "x,y,z" -> BlockId
+  private chunks = new Map<number, ChunkEntry>();
+  private deltas = new Map<string, BlockId>(); // "x,y,z" -> BlockId for save export
+  private deltasByChunk = new Map<number, Map<number, BlockId>>(); // chunkKey -> localIdx -> BlockId
+  private renderList: RenderChunkEntry[] = [];
+  private renderListDirty = true;
+
+  private lastNeededPcx = 999999;
+  private lastNeededPcz = 999999;
+  private lastNeededRd = -1;
+  private cachedNeeded: Array<{ cx: number; cz: number; key: number }> = [];
 
   constructor(
     private wasm: WasmWorldEngine,
     private renderer: WebGPURenderer
   ) {}
 
-  private chunkKey(cx: number, cz: number): string {
-    return `${cx},${cz}`;
+  private chunkKey(cx: number, cz: number): number {
+    return (cx + 32768) * 65536 + (cz + 32768);
   }
 
   private blockKey(x: number, y: number, z: number): string {
     return `${x},${y},${z}`;
+  }
+
+  private indexDelta(x: number, y: number, z: number, bid: BlockId): void {
+    const cx = Math.floor(x / CHUNK_X);
+    const cz = Math.floor(z / CHUNK_Z);
+    const ck = this.chunkKey(cx, cz);
+    let cmap = this.deltasByChunk.get(ck);
+    if (!cmap) {
+      cmap = new Map<number, BlockId>();
+      this.deltasByChunk.set(ck, cmap);
+    }
+    const lx = x - cx * CHUNK_X;
+    const lz = z - cz * CHUNK_Z;
+    cmap.set((lx * CHUNK_Z + lz) * CHUNK_Y + y, bid);
   }
 
   reset(seed: number, savedDeltas?: Array<[number, number, number, number]>): void {
@@ -45,10 +67,15 @@ export class WorldManager {
     }
     this.chunks.clear();
     this.deltas.clear();
+    this.deltasByChunk.clear();
+    this.renderList.length = 0;
+    this.renderListDirty = true;
+    this.lastNeededRd = -1;
     this.seed = seed | 0;
     if (savedDeltas) {
       for (const [x, y, z, b] of savedDeltas) {
         this.deltas.set(this.blockKey(x, y, z), b as BlockId);
+        this.indexDelta(x, y, z, b as BlockId);
       }
     }
   }
@@ -68,22 +95,11 @@ export class WorldManager {
     if (entry) return entry;
 
     const blocks = this.wasm.generateChunk(cx, cz, this.seed);
-    // Apply deltas falling inside this chunk
-    const baseX = cx * CHUNK_X;
-    const baseZ = cz * CHUNK_Z;
-    for (const [dk, bid] of this.deltas.entries()) {
-      const parts = dk.split(',');
-      const wx = Number(parts[0]);
-      const wy = Number(parts[1]);
-      const wz = Number(parts[2]);
-      if (
-        wx >= baseX && wx < baseX + CHUNK_X &&
-        wz >= baseZ && wz < baseZ + CHUNK_Z &&
-        wy >= 0 && wy < CHUNK_Y
-      ) {
-        const lx = wx - baseX;
-        const lz = wz - baseZ;
-        blocks[(lx * CHUNK_Z + lz) * CHUNK_Y + wy] = bid;
+    // Apply only deltas falling inside this chunk (O(chunkDeltas))
+    const cmap = this.deltasByChunk.get(key);
+    if (cmap) {
+      for (const [localIdx, bid] of cmap.entries()) {
+        blocks[localIdx] = bid;
       }
     }
 
@@ -100,15 +116,20 @@ export class WorldManager {
     const z = Math.floor(wz);
     const cx = Math.floor(x / CHUNK_X);
     const cz = Math.floor(z / CHUNK_Z);
-    const entry = this.chunks.get(this.chunkKey(cx, cz));
-    if (!entry) {
-      const dk = this.deltas.get(this.blockKey(x, y, z));
-      if (dk !== undefined) return dk;
-      return BlockId.AIR;
-    }
+    const ck = this.chunkKey(cx, cz);
+    const entry = this.chunks.get(ck);
     const lx = x - cx * CHUNK_X;
     const lz = z - cz * CHUNK_Z;
-    return entry.blocks[(lx * CHUNK_Z + lz) * CHUNK_Y + y] as BlockId;
+    const localIdx = (lx * CHUNK_Z + lz) * CHUNK_Y + y;
+    if (!entry) {
+      const cmap = this.deltasByChunk.get(ck);
+      if (cmap) {
+        const dk = cmap.get(localIdx);
+        if (dk !== undefined) return dk;
+      }
+      return BlockId.AIR;
+    }
+    return entry.blocks[localIdx] as BlockId;
   }
 
   setBlock(wx: number, wy: number, wz: number, blockId: BlockId): void {
@@ -118,6 +139,7 @@ export class WorldManager {
     if (y <= 0 || y >= CHUNK_Y) return;
 
     this.deltas.set(this.blockKey(x, y, z), blockId);
+    this.indexDelta(x, y, z, blockId);
 
     const cx = Math.floor(x / CHUNK_X);
     const cz = Math.floor(z / CHUNK_Z);
@@ -187,25 +209,39 @@ export class WorldManager {
     const unloadDist = renderDistance + 2;
     for (const [key, entry] of this.chunks.entries()) {
       if (Math.abs(entry.cx - pcx) > unloadDist || Math.abs(entry.cz - pcz) > unloadDist) {
-        if (entry.gpu) this.renderer.destroyChunkBuffers(entry.gpu);
+        if (entry.gpu) {
+          this.renderer.destroyChunkBuffers(entry.gpu);
+          this.renderListDirty = true;
+        }
         this.chunks.delete(key);
       }
     }
 
-    // Collect needed chunks sorted by distance from player
-    const needed: Array<{ cx: number; cz: number; dist: number }> = [];
-    for (let dx = -renderDistance; dx <= renderDistance; dx++) {
-      for (let dz = -renderDistance; dz <= renderDistance; dz++) {
-        if (dx * dx + dz * dz > (renderDistance + 0.5) * (renderDistance + 0.5)) continue;
-        needed.push({ cx: pcx + dx, cz: pcz + dz, dist: dx * dx + dz * dz });
+    // Recompute sorted needed list only when player crosses chunk boundary or changes render distance
+    if (pcx !== this.lastNeededPcx || pcz !== this.lastNeededPcz || renderDistance !== this.lastNeededRd) {
+      this.lastNeededPcx = pcx;
+      this.lastNeededPcz = pcz;
+      this.lastNeededRd = renderDistance;
+      const list: Array<{ cx: number; cz: number; key: number; dist: number }> = [];
+      const maxR2 = (renderDistance + 0.5) * (renderDistance + 0.5);
+      for (let dx = -renderDistance; dx <= renderDistance; dx++) {
+        for (let dz = -renderDistance; dz <= renderDistance; dz++) {
+          const d2 = dx * dx + dz * dz;
+          if (d2 > maxR2) continue;
+          const cx = pcx + dx;
+          const cz = pcz + dz;
+          list.push({ cx, cz, key: this.chunkKey(cx, cz), dist: d2 });
+        }
       }
+      list.sort((a, b) => a.dist - b.dist);
+      this.cachedNeeded = list;
     }
-    needed.sort((a, b) => a.dist - b.dist);
 
+    const needed = this.cachedNeeded;
     let generated = 0;
-    for (const item of needed) {
-      const key = this.chunkKey(item.cx, item.cz);
-      if (!this.chunks.has(key)) {
+    for (let i = 0; i < needed.length; i++) {
+      const item = needed[i];
+      if (!this.chunks.has(item.key)) {
         this.ensureChunkData(item.cx, item.cz);
         generated++;
         if (generated >= maxBuildsPerFrame + 2) break;
@@ -213,8 +249,8 @@ export class WorldManager {
     }
 
     let meshed = 0;
-    for (const item of needed) {
-      const entry = this.chunks.get(this.chunkKey(item.cx, item.cz));
+    for (let i = 0; i < needed.length; i++) {
+      const entry = this.chunks.get(needed[i].key);
       if (!entry || !entry.dirty) continue;
       this.meshChunk(entry);
       meshed++;
@@ -301,12 +337,20 @@ export class WorldManager {
       mesh.transIndices
     );
     entry.dirty = false;
+    this.renderListDirty = true;
   }
 
-  *getRenderBuffers(): Iterable<ChunkGpuBuffers> {
-    for (const c of this.chunks.values()) {
-      if (c.gpu) yield c.gpu;
+  getRenderBuffers(): readonly RenderChunkEntry[] {
+    if (this.renderListDirty) {
+      this.renderList.length = 0;
+      for (const c of this.chunks.values()) {
+        if (c.gpu) {
+          this.renderList.push({ cx: c.cx, cz: c.cz, gpu: c.gpu });
+        }
+      }
+      this.renderListDirty = false;
     }
+    return this.renderList;
   }
 
   getLoadedChunkCount(): number {
@@ -319,7 +363,7 @@ export class WorldManager {
     maxDist = 6.5,
     minDist = 0.1
   ): RaycastHit | null {
-    const step = 0.05;
+    const step = 0.065;
     let prevX = Math.floor(origin[0] + dir[0] * minDist);
     let prevY = Math.floor(origin[1] + dir[1] * minDist);
     let prevZ = Math.floor(origin[2] + dir[2] * minDist);

@@ -18,6 +18,7 @@ export interface MinerEntity extends SavedMiner {
   swing: number;
   targetBlock: [number, number, number] | null;
   mineCooldown: number;
+  scanCooldown?: number;
   beamTarget: [number, number, number] | null;
 }
 
@@ -47,12 +48,14 @@ export interface DragonEntity {
   attackCooldown: number;
   aggro: boolean;
   hitFlash: number;
-  /** Current attack target: 'player' or a bot id */
-  targetType: 'player' | 'bot';
-  /** Bot id when targetType === 'bot' */
+  /** Current attack target: 'player', 'bot', or 'hostile' */
+  targetType: 'player' | 'bot' | 'hostile';
+  /** Bot or Hostile id when targetType !== 'player' */
   targetBotId: string | null;
   /** Seconds until dragon re-rolls its target */
   retargetTimer: number;
+  /** Cooldown before this dragon can target the player again */
+  playerCooldown: number;
 }
 
 export interface AnimalEntity {
@@ -93,6 +96,8 @@ export interface NpcBotEntity {
   fleeTimer: number;
   /** Direction away from the attacking dragon */
   fleeYaw: number;
+  /** True for stationary/counter Seller NPCs that open the Shop */
+  isSeller?: boolean;
 }
 
 interface LaserBeam {
@@ -125,6 +130,7 @@ export interface EntityUpdateResult {
   playerDamage: number;
   dragonThreat: boolean;
   nearestDragonDist: number;
+  playerSheltered: boolean;
 }
 
 class MeshBuilder {
@@ -146,23 +152,29 @@ class MeshBuilder {
     this.buf = next;
   }
 
-  private pushVert(
-    x: number, y: number, z: number,
+  private emitQuad(
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number,
+    x3: number, y3: number, z3: number,
     nx: number, ny: number, nz: number,
-    r: number, g: number, b: number, emissive: number
+    cr: number, cg: number, cb: number, emissive: number
   ): void {
-    const i = this.floatCount;
-    this.buf[i] = x;
-    this.buf[i + 1] = y;
-    this.buf[i + 2] = z;
-    this.buf[i + 3] = nx;
-    this.buf[i + 4] = ny;
-    this.buf[i + 5] = nz;
-    this.buf[i + 6] = r;
-    this.buf[i + 7] = g;
-    this.buf[i + 8] = b;
-    this.buf[i + 9] = emissive;
-    this.floatCount += 10;
+    const b = this.buf;
+    let i = this.floatCount;
+    // v0
+    b[i] = x0; b[i + 1] = y0; b[i + 2] = z0; b[i + 3] = nx; b[i + 4] = ny; b[i + 5] = nz; b[i + 6] = cr; b[i + 7] = cg; b[i + 8] = cb; b[i + 9] = emissive;
+    // v1
+    b[i + 10] = x1; b[i + 11] = y1; b[i + 12] = z1; b[i + 13] = nx; b[i + 14] = ny; b[i + 15] = nz; b[i + 16] = cr; b[i + 17] = cg; b[i + 18] = cb; b[i + 19] = emissive;
+    // v2
+    b[i + 20] = x2; b[i + 21] = y2; b[i + 22] = z2; b[i + 23] = nx; b[i + 24] = ny; b[i + 25] = nz; b[i + 26] = cr; b[i + 27] = cg; b[i + 28] = cb; b[i + 29] = emissive;
+    // v0
+    b[i + 30] = x0; b[i + 31] = y0; b[i + 32] = z0; b[i + 33] = nx; b[i + 34] = ny; b[i + 35] = nz; b[i + 36] = cr; b[i + 37] = cg; b[i + 38] = cb; b[i + 39] = emissive;
+    // v2
+    b[i + 40] = x2; b[i + 41] = y2; b[i + 42] = z2; b[i + 43] = nx; b[i + 44] = ny; b[i + 45] = nz; b[i + 46] = cr; b[i + 47] = cg; b[i + 48] = cb; b[i + 49] = emissive;
+    // v3
+    b[i + 50] = x3; b[i + 51] = y3; b[i + 52] = z3; b[i + 53] = nx; b[i + 54] = ny; b[i + 55] = nz; b[i + 56] = cr; b[i + 57] = cg; b[i + 58] = cb; b[i + 59] = emissive;
+    this.floatCount = i + 60;
   }
 
   addBox(
@@ -179,52 +191,35 @@ class MeshBuilder {
     const hz = sz * 0.5;
 
     const cyw = Math.cos(yaw), syw = Math.sin(yaw);
-    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cp = pitch === 0 ? 1 : Math.cos(pitch);
+    const sp = pitch === 0 ? 0 : Math.sin(pitch);
 
-    const rot = (lx: number, ly: number, lz: number): [number, number, number] => {
-      // Pitch around X, then Yaw around Y
-      const y1 = ly * cp - lz * sp;
-      const z1 = ly * sp + lz * cp;
-      const x2 = lx * cyw + z1 * syw;
-      const z2 = -lx * syw + z1 * cyw;
-      return [cx + x2, cy + y1, cz + z2];
-    };
+    // Rotation matrix columns for pitch(X) then yaw(Y):
+    // ux = (cyw, 0, -syw), uy = (sp*syw, cp, sp*cyw), uz = (cp*syw, -sp, cp*cyw)
+    const uxx = cyw * hx, uxz = -syw * hx;
+    const uyx = sp * syw * hy, uyy = cp * hy, uyz = sp * cyw * hy;
+    const uzx = cp * syw * hz, uzy = -sp * hz, uzz = cp * cyw * hz;
 
-    const rotN = (nx: number, ny: number, nz: number): [number, number, number] => {
-      const y1 = ny * cp - nz * sp;
-      const z1 = ny * sp + nz * cp;
-      return [nx * cyw + z1 * syw, y1, -nx * syw + z1 * cyw];
-    };
+    const x000 = cx - uxx - uyx - uzx, y000 = cy - uyy - uzy, z000 = cz - uxz - uyz - uzz;
+    const x100 = cx + uxx - uyx - uzx, y100 = y000, z100 = cz + uxz - uyz - uzz;
+    const x110 = cx + uxx + uyx - uzx, y110 = cy + uyy - uzy, z110 = cz + uxz + uyz - uzz;
+    const x010 = cx - uxx + uyx - uzx, y010 = y110, z010 = cz - uxz + uyz - uzz;
+    const x001 = cx - uxx - uyx + uzx, y001 = cy - uyy + uzy, z001 = cz - uxz - uyz + uzz;
+    const x101 = cx + uxx - uyx + uzx, y101 = y001, z101 = cz + uxz - uyz + uzz;
+    const x111 = cx + uxx + uyx + uzx, y111 = cy + uyy + uzy, z111 = cz + uxz + uyz + uzz;
+    const x011 = cx - uxx + uyx + uzx, y011 = y111, z011 = cz - uxz + uyz + uzz;
 
-    const quad = (
-      p0: [number, number, number], p1: [number, number, number],
-      p2: [number, number, number], p3: [number, number, number],
-      n: [number, number, number], shade: number
-    ) => {
-      const cr = r * shade, cg = g * shade, cb = b * shade;
-      this.pushVert(p0[0], p0[1], p0[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-      this.pushVert(p1[0], p1[1], p1[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-      this.pushVert(p2[0], p2[1], p2[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-      this.pushVert(p0[0], p0[1], p0[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-      this.pushVert(p2[0], p2[1], p2[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-      this.pushVert(p3[0], p3[1], p3[2], n[0], n[1], n[2], cr, cg, cb, emissive);
-    };
+    // Transformed unit normals
+    const nyx = sp * syw, nyy = cp, nyz = sp * cyw;
+    const nxx = cyw, nxz = -syw;
+    const nzx = cp * syw, nzy = -sp, nzz = cp * cyw;
 
-    const c000 = rot(-hx, -hy, -hz);
-    const c100 = rot(hx, -hy, -hz);
-    const c110 = rot(hx, hy, -hz);
-    const c010 = rot(-hx, hy, -hz);
-    const c001 = rot(-hx, -hy, hz);
-    const c101 = rot(hx, -hy, hz);
-    const c111 = rot(hx, hy, hz);
-    const c011 = rot(-hx, hy, hz);
-
-    quad(c010, c011, c111, c110, rotN(0, 1, 0), 1.0);   // +Y
-    quad(c001, c000, c100, c101, rotN(0, -1, 0), 0.65); // -Y
-    quad(c111, c101, c100, c110, rotN(1, 0, 0), 0.86);  // +X
-    quad(c010, c000, c001, c011, rotN(-1, 0, 0), 0.82); // -X
-    quad(c011, c001, c101, c111, rotN(0, 0, 1), 0.9);   // +Z
-    quad(c110, c100, c000, c010, rotN(0, 0, -1), 0.78); // -Z
+    this.emitQuad(x010, y010, z010, x011, y011, z011, x111, y111, z111, x110, y110, z110, nyx, nyy, nyz, r, g, b, emissive);
+    this.emitQuad(x001, y001, z001, x000, y000, z000, x100, y100, z100, x101, y101, z101, -nyx, -nyy, -nyz, r * 0.65, g * 0.65, b * 0.65, emissive);
+    this.emitQuad(x111, y111, z111, x101, y101, z101, x100, y100, z100, x110, y110, z110, nxx, 0, nxz, r * 0.86, g * 0.86, b * 0.86, emissive);
+    this.emitQuad(x010, y010, z010, x000, y000, z000, x001, y001, z001, x011, y011, z011, -nxx, 0, -nxz, r * 0.82, g * 0.82, b * 0.82, emissive);
+    this.emitQuad(x011, y011, z011, x001, y001, z001, x101, y101, z101, x111, y111, z111, nzx, nzy, nzz, r * 0.9, g * 0.9, b * 0.9, emissive);
+    this.emitQuad(x110, y110, z110, x100, y100, z100, x000, y000, z000, x010, y010, z010, -nzx, -nzy, -nzz, r * 0.78, g * 0.78, b * 0.78, emissive);
   }
 
   addBeam(
@@ -339,6 +334,9 @@ export class EntitySystem {
   private fireballs: Fireball[] = [];
   private particles: Particle[] = [];
   private dragonRespawnTimer = 0;
+  private prevPlayerX = 0;
+  private prevPlayerZ = 0;
+  private hasPrevPlayer = false;
   private mesh = new MeshBuilder();
 
   constructor(private world: WorldManager, private sound: SoundEngine) {}
@@ -348,6 +346,7 @@ export class EntitySystem {
     savedMiners?: SavedMiner[],
     savedDrones?: SavedDrone[]
   ): void {
+    this.hasPrevPlayer = false;
     this.cars = (savedCars || []).map((c) => ({
       ...c,
       vx: 0, vy: 0, vz: 0, speed: 0, wheelSpin: 0, steerAngle: 0,
@@ -355,7 +354,7 @@ export class EntitySystem {
 
     this.miners = (savedMiners || []).map((m) => ({
       ...m,
-      vx: 0, vz: 0, yaw: 0, swing: 0, targetBlock: null, mineCooldown: 0.5, beamTarget: null,
+      vx: 0, vz: 0, yaw: 0, swing: 0, targetBlock: null, mineCooldown: 0.5, scanCooldown: 0, beamTarget: null,
     }));
 
     this.drones = (savedDrones || []).map((d, idx) => ({
@@ -404,12 +403,13 @@ export class EntitySystem {
         orbitRadius: 22 + i * 4,
         homeX: hx,
         homeZ: hz,
-        attackCooldown: 8.0 + i * 1.5,
+        attackCooldown: 6.0 + i * 1.5,
         aggro: false,
         hitFlash: 0,
-        targetType: 'player',
+        targetType: 'bot',
         targetBotId: null,
-        retargetTimer: 5.0 + i * 1.6,
+        retargetTimer: 3.5 + i * 1.6,
+        playerCooldown: 4.0 + i * 2.0,
       });
     });
 
@@ -436,9 +436,10 @@ export class EntitySystem {
       });
     }
 
-    // Spawn Friendly Minecraft-style NPC Bots across Village, Shop, Road, Bridge, Cave & Lava-World
-    const botDefs: Array<{ name: string; color: [number, number, number]; pos: [number, number]; isLava?: boolean }> = [
-      { name: 'Shopkeeper Alex', color: [0.95, 0.78, 0.15], pos: [-8, 2] },
+    // Spawn Friendly Minecraft-style NPC Bots & Sellers across Village, Shop, Road, Bridge, Cave & Lava-World
+    const botDefs: Array<{ name: string; color: [number, number, number]; pos: [number, number]; isLava?: boolean; isSeller?: boolean }> = [
+      { name: 'Shopkeeper Alex (Seller)', color: [0.98, 0.8, 0.14], pos: [-8, 0], isSeller: true },
+      { name: 'Arms Seller Marcus', color: [0.16, 0.85, 0.56], pos: [-4, 5], isSeller: true },
       { name: 'Road Guide Ava', color: [0.2, 0.72, 0.95], pos: [3, this.world.getRoadCenterZ(3) - 2] },
       { name: 'Village Builder Sam', color: [0.88, 0.42, 0.22], pos: [8, 4] },
       { name: 'Quarry Miner Steve', color: [0.25, 0.85, 0.42], pos: [-5, -7] },
@@ -460,14 +461,15 @@ export class EntitySystem {
         x: b.pos[0],
         y: by,
         z: b.pos[1],
-        yaw: 0,
+        yaw: b.isSeller ? 0 : 0,
         vy: 0,
         walkPhase: 0,
         patrolCenter: b.pos,
         patrolTimer: 1 + i,
-        targetPos: [b.pos[0] + 3, b.pos[1]],
+        targetPos: [b.pos[0], b.pos[1]],
         fleeTimer: 0,
         fleeYaw: 0,
+        isSeller: b.isSeller,
       };
     });
   }
@@ -545,20 +547,158 @@ export class EntitySystem {
     return best;
   }
 
-  damageHostile(eye: [number, number, number], dir: [number, number, number], range: number, damage: number): boolean {
-    let hit: HostileEntity | null = null;
-    let best = range;
-    for (const enemy of this.hostiles) {
-      const vx = enemy.x - eye[0], vy = enemy.y + 1 - eye[1], vz = enemy.z - eye[2];
-      const distance = Math.hypot(vx, vy, vz);
-      if (distance > best) continue;
-      const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / Math.max(distance, 0.01);
-      if (dot > 0.94) { hit = enemy; best = distance; }
+  /** Returns true when the player is underground, indoors, or under solid overhead cover. */
+  hasOverheadShelter(wx: number, wy: number, wz: number): boolean {
+    if (wy <= 34) return true;
+    const bx = Math.floor(wx);
+    const bz = Math.floor(wz);
+    const startY = Math.floor(wy) + 2;
+    const endY = Math.min(94, startY + 14);
+    for (let by = startY; by <= endY; by++) {
+      if (this.world.isSolidAt(bx, by, bz)) return true;
     }
-    if (!hit) return false;
-    hit.hp -= damage;
-    for (let i = 0; i < 7; i++) this.particles.push({ x: hit.x, y: hit.y + 1, z: hit.z, vx: (Math.random() - .5) * 4, vy: Math.random() * 3, vz: (Math.random() - .5) * 4, r: 0.2, g: 0.95, b: 0.25, size: .16, life: .35, emissive: 1 });
-    return true;
+    // Also detect enclosed doorways/windows inside village buildings & shops
+    let coveredSides = 0;
+    for (const [ox, oz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      for (let by = startY; by <= startY + 8; by++) {
+        if (this.world.isSolidAt(bx + ox, by, bz + oz)) {
+          coveredSides++;
+          break;
+        }
+      }
+    }
+    return coveredSides >= 3;
+  }
+
+  /** Fires/swings the equipped weapon along look direction against both Hostiles and Sky Dragons. */
+  attackWithWeapon(
+    eye: [number, number, number],
+    dir: [number, number, number],
+    range: number,
+    damage: number,
+    spreadCos: number,
+    weapon: WeaponType
+  ): boolean {
+    let bestDist = range;
+    let bestHostile: HostileEntity | null = null;
+    let bestDragon: DragonEntity | null = null;
+
+    for (const enemy of this.hostiles) {
+      const vx = enemy.x - eye[0];
+      const vy = enemy.y + 1.0 - eye[1];
+      const vz = enemy.z - eye[2];
+      const d = Math.hypot(vx, vy, vz);
+      if (d > bestDist) continue;
+      const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / Math.max(d, 0.01);
+      if (dot > spreadCos) {
+        bestDist = d;
+        bestHostile = enemy;
+      }
+    }
+
+    for (const dr of this.dragons) {
+      const vx = dr.x - eye[0];
+      const vy = dr.y - eye[1];
+      const vz = dr.z - eye[2];
+      const d = Math.hypot(vx, vy, vz);
+      if (d > bestDist) continue;
+      const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / Math.max(d, 0.01);
+      if (dot > spreadCos) {
+        bestDist = d;
+        bestHostile = null;
+        bestDragon = dr;
+      }
+    }
+
+    const isRanged = weapon !== 'pickaxe' && weapon !== 'axe';
+    let hitX = eye[0] + dir[0] * Math.min(range, bestDist);
+    let hitY = eye[1] + dir[1] * Math.min(range, bestDist);
+    let hitZ = eye[2] + dir[2] * Math.min(range, bestDist);
+
+    if (bestHostile) {
+      bestHostile.hp -= damage;
+      hitX = bestHostile.x;
+      hitY = bestHostile.y + 1.0;
+      hitZ = bestHostile.z;
+      for (let i = 0; i < 7; i++) {
+        this.particles.push({
+          x: hitX, y: hitY, z: hitZ,
+          vx: (Math.random() - 0.5) * 4, vy: Math.random() * 3, vz: (Math.random() - 0.5) * 4,
+          r: 0.2, g: 0.95, b: 0.25, size: 0.16, life: 0.35, emissive: 1,
+        });
+      }
+    } else if (bestDragon) {
+      bestDragon.hp -= damage;
+      bestDragon.hitFlash = 0.2;
+      hitX = bestDragon.x;
+      hitY = bestDragon.y;
+      hitZ = bestDragon.z;
+      for (let i = 0; i < 8; i++) {
+        this.particles.push({
+          x: hitX, y: hitY, z: hitZ,
+          vx: (Math.random() - 0.5) * 6, vy: (Math.random() - 0.5) * 6, vz: (Math.random() - 0.5) * 6,
+          r: 1.0, g: 0.35, b: 0.95, size: 0.22, life: 0.38, emissive: 1,
+        });
+      }
+    }
+
+    if (isRanged) {
+      const tracerColor: [number, number, number] =
+        weapon === 'machine_gun' ? [1.0, 0.85, 0.25] :
+        weapon === 'ak47' ? [1.0, 0.55, 0.15] :
+        weapon === 'shotgun' ? [1.0, 0.35, 0.15] :
+        weapon === 'mp5' ? [0.25, 0.95, 1.0] : [0.85, 0.78, 0.45];
+      this.lasers.push({
+        x0: eye[0] + dir[0] * 0.6,
+        y0: eye[1] - 0.12 + dir[1] * 0.6,
+        z0: eye[2] + dir[2] * 0.6,
+        x1: hitX,
+        y1: hitY,
+        z1: hitZ,
+        color: tracerColor,
+        life: 0.08,
+      });
+    }
+
+    return Boolean(bestHostile || bestDragon);
+  }
+
+  private pickNextDragonTarget(
+    dr: DragonEntity,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    distToPlayer: number,
+    isPlaying: boolean,
+    playerSheltered: boolean,
+    allowPlayer: boolean
+  ): void {
+    const candidates: Array<{ type: 'player' | 'bot' | 'hostile'; id: string | null }> = [];
+    if (allowPlayer && isPlaying && !playerSheltered && dr.playerCooldown <= 0 && playerY > 25 && distToPlayer < 38) {
+      candidates.push({ type: 'player', id: null });
+    }
+    for (const bot of this.bots) {
+      if (!bot.isSeller && bot.y > 25 && (bot.x - dr.x) ** 2 + (bot.z - dr.z) ** 2 < 58 * 58) {
+        candidates.push({ type: 'bot', id: bot.id });
+      }
+    }
+    for (const enemy of this.hostiles) {
+      if (enemy.y > 25 && (enemy.x - dr.x) ** 2 + (enemy.z - dr.z) ** 2 < 58 * 58) {
+        candidates.push({ type: 'hostile', id: enemy.id });
+      }
+    }
+
+    const chance = allowPlayer ? 0.6 : 0.75;
+    if (candidates.length > 0 && Math.random() < chance) {
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      dr.aggro = true;
+      dr.targetType = chosen.type;
+      dr.targetBotId = chosen.id;
+    } else {
+      dr.aggro = false;
+      dr.targetType = 'bot';
+      dr.targetBotId = null;
+    }
   }
 
   update(
@@ -571,6 +711,14 @@ export class EntitySystem {
     driveInput: { throttle: number; steer: number; brake: boolean },
     isPlaying: boolean
   ): EntityUpdateResult {
+    const playerSheltered = this.hasOverheadShelter(playerX, playerY, playerZ);
+    const invDt = dt > 0.0001 ? 1 / dt : 60;
+    const playerVx = this.hasPrevPlayer ? (playerX - this.prevPlayerX) * invDt : 0;
+    const playerVz = this.hasPrevPlayer ? (playerZ - this.prevPlayerZ) * invDt : 0;
+    this.prevPlayerX = playerX;
+    this.prevPlayerZ = playerZ;
+    this.hasPrevPlayer = true;
+
     const res: EntityUpdateResult = {
       goldEarned: 0,
       diamondsEarned: 0,
@@ -579,6 +727,7 @@ export class EntitySystem {
       playerDamage: 0,
       dragonThreat: false,
       nearestDragonDist: 999,
+      playerSheltered,
     };
 
     for (const fish of this.fish) {
@@ -687,6 +836,7 @@ export class EntitySystem {
     // 2. Update Miner Bots
     for (const miner of this.miners) {
       miner.mineCooldown -= dt;
+      miner.scanCooldown = (miner.scanCooldown ?? 0) - dt;
       miner.swing += dt * 7;
       miner.beamTarget = null;
 
@@ -702,7 +852,8 @@ export class EntitySystem {
         continue;
       }
 
-      if (!miner.targetBlock) {
+      if (!miner.targetBlock && (miner.scanCooldown ?? 0) <= 0) {
+        miner.scanCooldown = 0.45;
         // Scan for ores first, then stone/basalt
         let bestPos: [number, number, number] | null = null;
         let bestScore = -9999;
@@ -774,7 +925,7 @@ export class EntitySystem {
       }
     }
 
-    // 3. Update Guardian Drones (orbit player + shoot lasers at Dragons!)
+    // 3. Update Guardian Drones (orbit player + shoot lasers at attacking Dragons & Hostiles!)
     this.drones.forEach((drone, idx) => {
       drone.rotorAngle += dt * 22;
       drone.fireCooldown -= dt;
@@ -788,35 +939,57 @@ export class EntitySystem {
       drone.y += (targetY - drone.y) * Math.min(1, dt * 6);
       drone.z += (targetZ - drone.z) * Math.min(1, dt * 6);
 
-      // Find nearest Dragon within 55 blocks
+      // Prioritize Dragons attacking player, then any Dragon within 55 blocks, then nearby Hostiles
       let targetDragon: DragonEntity | null = null;
-      let bestDist = 55;
+      let bestScoreDist = 55;
       for (const dr of this.dragons) {
         const d = Math.hypot(dr.x - drone.x, dr.y - drone.y, dr.z - drone.z);
-        if (d < bestDist) {
-          bestDist = d;
+        if (d >= 55) continue;
+        const effectiveDist = dr.aggro && dr.targetType === 'player' ? d * 0.45 : d;
+        if (effectiveDist < bestScoreDist) {
+          bestScoreDist = effectiveDist;
           targetDragon = dr;
         }
       }
 
-      if (targetDragon) {
-        drone.yaw = Math.atan2(targetDragon.x - drone.x, targetDragon.z - drone.z);
+      let targetHostile: HostileEntity | null = null;
+      if (!targetDragon) {
+        let bestHostileDist = 26;
+        for (const h of this.hostiles) {
+          const d = Math.hypot(h.x - drone.x, h.y + 1 - drone.y, h.z - drone.z);
+          if (d < bestHostileDist) {
+            bestHostileDist = d;
+            targetHostile = h;
+          }
+        }
+      }
+
+      const aimX = targetDragon ? targetDragon.x : targetHostile ? targetHostile.x : 0;
+      const aimY = targetDragon ? targetDragon.y : targetHostile ? targetHostile.y + 1.0 : 0;
+      const aimZ = targetDragon ? targetDragon.z : targetHostile ? targetHostile.z : 0;
+
+      if (targetDragon || targetHostile) {
+        drone.yaw = Math.atan2(aimX - drone.x, aimZ - drone.z);
         if (drone.fireCooldown <= 0) {
           drone.fireCooldown = Math.max(0.28, 0.72 - drone.tier * 0.12);
           const dmg = 16 + drone.tier * 8;
-          targetDragon.hp -= dmg;
-          targetDragon.hitFlash = 0.16;
+          if (targetDragon) {
+            targetDragon.hp -= dmg;
+            targetDragon.hitFlash = 0.16;
+          } else if (targetHostile) {
+            targetHostile.hp -= dmg;
+          }
 
           const laserColor: [number, number, number] = drone.tier >= 2 ? [1.0, 0.2, 0.95] : [0.05, 0.95, 1.0];
           this.lasers.push({
             x0: drone.x, y0: drone.y, z0: drone.z,
-            x1: targetDragon.x, y1: targetDragon.y, z1: targetDragon.z,
+            x1: aimX, y1: aimY, z1: aimZ,
             color: laserColor,
             life: 0.18,
           });
-          for (let p = 0; p < 6; p++) {
+          for (let p = 0; p < 5; p++) {
             this.particles.push({
-              x: targetDragon.x, y: targetDragon.y, z: targetDragon.z,
+              x: aimX, y: aimY, z: aimZ,
               vx: (Math.random() - 0.5) * 6,
               vy: (Math.random() - 0.5) * 6,
               vz: (Math.random() - 0.5) * 6,
@@ -831,7 +1004,7 @@ export class EntitySystem {
       }
     });
 
-    // 4. Update Dragons (fly in sky, swoop & attack player or bots!)
+    // 4. Update Dragons (attack player at most ONCE per pass, disengage if player runs away or shelters indoors!)
     for (let i = this.dragons.length - 1; i >= 0; i--) {
       const dr = this.dragons[i];
       if (dr.hp <= 0) {
@@ -840,7 +1013,7 @@ export class EntitySystem {
         res.diamondsEarned += 5;
         this.sound.playExplosion();
         this.sound.playCoin();
-        for (let p = 0; p < 28; p++) {
+        for (let p = 0; p < 24; p++) {
           this.particles.push({
             x: dr.x, y: dr.y, z: dr.z,
             vx: (Math.random() - 0.5) * 14,
@@ -857,55 +1030,74 @@ export class EntitySystem {
       dr.wingPhase += dt * 5.2;
       dr.hitFlash = Math.max(0, dr.hitFlash - dt);
       dr.attackCooldown -= dt;
+      dr.playerCooldown = Math.max(0, dr.playerCooldown - dt);
 
       const distToPlayer = Math.hypot(playerX - dr.x, playerY - dr.y, playerZ - dr.z);
       if (distToPlayer < res.nearestDragonDist) res.nearestDragonDist = distToPlayer;
 
-      // Dragons take short, unpredictable hunting passes rather than permanently
-      // locking onto the player. A pass can target any valid nearby character.
-      dr.retargetTimer -= dt;
-      if (dr.retargetTimer <= 0) {
-        dr.retargetTimer = 7.0 + Math.random() * 8.0;
-        const candidates: Array<{ type: 'player' | 'bot'; id: string | null }> = [];
-        if (isPlaying && playerY > 25 && distToPlayer < 60) {
-          candidates.push({ type: 'player', id: null });
+      // Check if player is actively running away from this dragon
+      const awayHoriz = Math.hypot(playerX - dr.x, playerZ - dr.z) || 1;
+      const awaySpeed = ((playerX - dr.x) * playerVx + (playerZ - dr.z) * playerVz) / awayHoriz;
+      const playerRunningAway = distToPlayer > 17 && awaySpeed > 3.6;
+
+      // If currently targeting player, drop aggro immediately when running away, sheltered, or far
+      if (dr.aggro && dr.targetType === 'player') {
+        if (!isPlaying || playerSheltered || playerRunningAway || distToPlayer > 36) {
+          dr.playerCooldown = 14 + Math.random() * 6;
+          dr.retargetTimer = 5 + Math.random() * 5;
+          this.pickNextDragonTarget(dr, playerX, playerY, playerZ, distToPlayer, isPlaying, playerSheltered, false);
         }
-        const nearbyBots = this.bots.filter(b =>
-          b.y > 25 && Math.hypot(b.x - dr.x, b.z - dr.z) < 55
-        );
-        for (const bot of nearbyBots) candidates.push({ type: 'bot', id: bot.id });
-        const chosen = candidates.length > 0 && Math.random() < 0.48
-          ? candidates[Math.floor(Math.random() * candidates.length)]
-          : null;
-        dr.aggro = chosen !== null;
-        dr.targetType = chosen?.type || 'player';
-        dr.targetBotId = chosen?.id || null;
       }
 
-      // Resolve the actual target position
+      // Periodically pick a fresh target (never re-picking player while playerCooldown > 0 or sheltered)
+      dr.retargetTimer -= dt;
+      if (dr.retargetTimer <= 0) {
+        dr.retargetTimer = 7.0 + Math.random() * 7.0;
+        this.pickNextDragonTarget(dr, playerX, playerY, playerZ, distToPlayer, isPlaying, playerSheltered, true);
+      }
+
+      // Resolve actual target coordinates
       let targetTX = playerX;
       let targetTY = playerY;
       let targetTZ = playerZ;
-      let targetValid = dr.aggro && isPlaying;
+      let targetValid = false;
 
-      if (dr.targetType === 'bot' && dr.targetBotId) {
-        const tBot = this.bots.find(b => b.id === dr.targetBotId);
-        if (tBot && tBot.y > 25 && Math.hypot(tBot.x - dr.x, tBot.z - dr.z) < 60) {
-          targetTX = tBot.x;
-          targetTY = tBot.y;
-          targetTZ = tBot.z;
-          targetValid = isPlaying && dr.aggro;
-        } else {
-          // Bot too far or in lava world — fallback to player
-          dr.targetType = 'player';
-          dr.targetBotId = null;
-          dr.aggro = false;
-          targetValid = false;
+      if (dr.aggro && isPlaying) {
+        if (dr.targetType === 'player') {
+          if (!playerSheltered && distToPlayer <= 38) {
+            targetValid = true;
+          } else {
+            this.pickNextDragonTarget(dr, playerX, playerY, playerZ, distToPlayer, isPlaying, playerSheltered, false);
+          }
+        } else if (dr.targetType === 'bot' && dr.targetBotId) {
+          const tBot = this.bots.find((b) => b.id === dr.targetBotId);
+          if (tBot && !tBot.isSeller && tBot.y > 25 && Math.hypot(tBot.x - dr.x, tBot.z - dr.z) < 62) {
+            targetTX = tBot.x;
+            targetTY = tBot.y;
+            targetTZ = tBot.z;
+            targetValid = true;
+          } else {
+            dr.aggro = false;
+            dr.targetBotId = null;
+          }
+        } else if (dr.targetType === 'hostile' && dr.targetBotId) {
+          const tHostile = this.hostiles.find((h) => h.id === dr.targetBotId);
+          if (tHostile && tHostile.y > 25 && Math.hypot(tHostile.x - dr.x, tHostile.z - dr.z) < 62) {
+            targetTX = tHostile.x;
+            targetTY = tHostile.y;
+            targetTZ = tHostile.z;
+            targetValid = true;
+          } else {
+            dr.aggro = false;
+            dr.targetBotId = null;
+          }
         }
       }
 
       if (targetValid) {
-        res.dragonThreat = true;
+        if (dr.targetType === 'player' && !playerSheltered) {
+          res.dragonThreat = true;
+        }
         // Swoop & circle around target
         dr.orbitAngle += dt * 0.65;
         const tx = targetTX + Math.cos(dr.orbitAngle) * 18;
@@ -923,8 +1115,8 @@ export class EntitySystem {
         dr.yaw = Math.atan2(targetTX - dr.x, targetTZ - dr.z);
 
         const distToTarget = Math.hypot(targetTX - dr.x, targetTY - dr.y, targetTZ - dr.z);
-        if (dr.attackCooldown <= 0 && distToTarget < 36 && Math.random() < 0.65) {
-          dr.attackCooldown = 8.0 + Math.random() * 7.0;
+        if (dr.attackCooldown <= 0 && distToTarget < 34) {
+          dr.attackCooldown = 6.5 + Math.random() * 6.0;
           const fx = targetTX - dr.x;
           const fy = targetTY + 1.0 - dr.y;
           const fz = targetTZ - dr.z;
@@ -938,6 +1130,13 @@ export class EntitySystem {
           });
           this.sound.playDragonRoar();
           this.sound.playFireball();
+
+          // Attack player ONCE, then switch to attacking another bot/hostile or patrol!
+          if (dr.targetType === 'player') {
+            dr.playerCooldown = 20 + Math.random() * 10;
+            dr.retargetTimer = 5 + Math.random() * 5;
+            this.pickNextDragonTarget(dr, playerX, playerY, playerZ, distToPlayer, isPlaying, playerSheltered, false);
+          }
         }
       } else {
         // Patrol sky majestically
@@ -968,12 +1167,12 @@ export class EntitySystem {
           x: hx, y: 74, z: hz, yaw: ang + Math.PI, pitch: 0, wingPhase: 0,
           hp: 100, maxHp: 100, orbitAngle: ang, orbitRadius: 24,
           homeX: hx, homeZ: hz, attackCooldown: 8, aggro: false, hitFlash: 0,
-          targetType: 'player', targetBotId: null, retargetTimer: 5 + Math.random() * 5,
+          targetType: 'bot', targetBotId: null, retargetTimer: 4 + Math.random() * 4, playerCooldown: 6,
         });
       }
     }
 
-    // 5. Update Dragon Fireballs (hit player AND bots!)
+    // 5. Update Dragon Fireballs (hit player if unsheltered, bots & hostiles!)
     for (let i = this.fireballs.length - 1; i >= 0; i--) {
       const fb = this.fireballs[i];
       fb.life -= dt;
@@ -981,7 +1180,7 @@ export class EntitySystem {
       fb.y += fb.vy * dt;
       fb.z += fb.vz * dt;
 
-      if (Math.random() < 0.6) {
+      if (Math.random() < 0.45) {
         this.particles.push({
           x: fb.x, y: fb.y, z: fb.z,
           vx: (Math.random() - 0.5) * 1.5, vy: 0.6, vz: (Math.random() - 0.5) * 1.5,
@@ -992,52 +1191,65 @@ export class EntitySystem {
       const dPlayer = Math.hypot(fb.x - playerX, fb.y - (playerY + 1.0), fb.z - playerZ);
       const hitBlock = this.world.isSolidAt(fb.x, fb.y, fb.z);
 
-      // Check fireball hit on player
-      if (dPlayer < 1.8) {
+      // Check fireball hit on player (blocked when sheltered indoors or underground)
+      if (!playerSheltered && dPlayer < 1.8) {
         res.playerDamage += 14;
         this.sound.playExplosion();
         this.fireballs.splice(i, 1);
         continue;
       }
 
-      // Check fireball hit on NPC bots — make them flinch and flee
-      let hitBot = false;
-      for (const bot of this.bots) {
-        const dBot = Math.hypot(fb.x - bot.x, fb.y - (bot.y + 1.0), fb.z - bot.z);
-        if (dBot < 2.0) {
-          hitBot = true;
+      // Check fireball hit on Hostiles
+      let hitEntity = false;
+      for (const enemy of this.hostiles) {
+        const dH = Math.hypot(fb.x - enemy.x, fb.y - (enemy.y + 1.0), fb.z - enemy.z);
+        if (dH < 2.2) {
+          hitEntity = true;
+          enemy.hp -= 35;
           this.sound.playExplosion();
-          // Spawn hit particles on the bot
-          for (let p = 0; p < 8; p++) {
-            this.particles.push({
-              x: bot.x, y: bot.y + 1.0, z: bot.z,
-              vx: (Math.random() - 0.5) * 5,
-              vy: 1.5 + Math.random() * 3,
-              vz: (Math.random() - 0.5) * 5,
-              r: 1.0, g: 0.5, b: 0.15, size: 0.2, life: 0.4, emissive: 1,
-            });
-          }
-          // Bot flinches: spike walk phase and start fleeing away from fireball
-          bot.walkPhase += 4.0;
-          bot.fleeTimer = 2.5 + Math.random() * 1.5;
-          bot.fleeYaw = Math.atan2(bot.x - fb.x, bot.z - fb.z);
           break;
         }
       }
-      if (hitBot) {
+
+      // Check fireball hit on NPC bots — make them flinch and flee
+      if (!hitEntity) {
+        for (const bot of this.bots) {
+          if (bot.isSeller) continue;
+          const dBot = Math.hypot(fb.x - bot.x, fb.y - (bot.y + 1.0), fb.z - bot.z);
+          if (dBot < 2.0) {
+            hitEntity = true;
+            this.sound.playExplosion();
+            for (let p = 0; p < 6; p++) {
+              this.particles.push({
+                x: bot.x, y: bot.y + 1.0, z: bot.z,
+                vx: (Math.random() - 0.5) * 5,
+                vy: 1.5 + Math.random() * 3,
+                vz: (Math.random() - 0.5) * 5,
+                r: 1.0, g: 0.5, b: 0.15, size: 0.2, life: 0.4, emissive: 1,
+              });
+            }
+            bot.walkPhase += 4.0;
+            bot.fleeTimer = 2.5 + Math.random() * 1.5;
+            bot.fleeYaw = Math.atan2(bot.x - fb.x, bot.z - fb.z);
+            break;
+          }
+        }
+      }
+
+      if (hitEntity) {
         this.fireballs.splice(i, 1);
         continue;
       }
 
       if (hitBlock || fb.life <= 0) {
-        if (hitBlock && dPlayer < 3.5) {
+        if (!playerSheltered && hitBlock && dPlayer < 3.5) {
           res.playerDamage += 7;
         }
         this.fireballs.splice(i, 1);
       }
     }
 
-    // 6. Update Animals
+    // 6. Update Animals (skip support probes when very far from player)
     for (const a of this.animals) {
       a.moveTimer -= dt;
       if (a.moveTimer <= 0) {
@@ -1045,7 +1257,7 @@ export class EntitySystem {
         a.moving = Math.random() > 0.35;
         a.yaw += (Math.random() - 0.5) * 2.2;
       }
-      if (a.moving) {
+      if (a.moving && (a.x - playerX) ** 2 + (a.z - playerZ) ** 2 < 4900) {
         a.walkPhase += dt * 7;
         const spd = a.kind === 'chicken' ? 2.2 : 1.7;
         const nx = a.x + Math.sin(a.yaw) * spd * dt;
@@ -1061,14 +1273,20 @@ export class EntitySystem {
       }
     }
 
-    // 7. Update Friendly NPC Bots (patrol, face player, flee from dragons)
+    // 7. Update Friendly NPC Bots & Sellers (patrol, face player, flee from dragons)
     for (const bot of this.bots) {
+      if (bot.isSeller) {
+        // Sellers remain safely at their shop counter/plaza and warmly face nearby players
+        bot.yaw = Math.hypot(playerX - bot.x, playerZ - bot.z) < 8
+          ? Math.atan2(playerX - bot.x, playerZ - bot.z)
+          : 0;
+        bot.walkPhase = 0;
+        continue;
+      }
+
       // --- Dragon awareness: flee if any dragon is targeting this bot ---
-      let dragonTargeting = false;
       for (const dr of this.dragons) {
         if (dr.targetType === 'bot' && dr.targetBotId === bot.id && dr.aggro) {
-          dragonTargeting = true;
-          // Flee away from the dragon
           bot.fleeYaw = Math.atan2(bot.x - dr.x, bot.z - dr.z);
           bot.fleeTimer = Math.max(bot.fleeTimer, 1.5);
           break;
@@ -1640,8 +1858,13 @@ export class EntitySystem {
       m.addBox(backX, bot.y + 1.12, backZ, 0.38, 0.46, 0.13, bot.yaw, packColor[0], packColor[1], packColor[2]);
       m.addBox(backX, bot.y + 1.12, backZ, 0.16, 0.16, 0.145, bot.yaw, 0.96, 0.72, 0.16, 1);
 
-      // Friendly floating beacon gem above NPC bot
-      m.addBox(bot.x, bot.y + 2.32, bot.z, 0.22, 0.22, 0.22, bot.yaw + bot.walkPhase * 0.4, r, g, b, 1);
+      // Friendly floating beacon gem above NPC bot (golden-emerald merchant gem above Sellers)
+      if (bot.isSeller) {
+        m.addBox(bot.x, bot.y + 2.42, bot.z, 0.30, 0.30, 0.30, bot.yaw + 0.78, 1.0, 0.85, 0.12, 1);
+        m.addBox(bot.x, bot.y + 2.74, bot.z, 0.16, 0.22, 0.16, bot.yaw, 0.16, 0.92, 0.45, 1);
+      } else {
+        m.addBox(bot.x, bot.y + 2.32, bot.z, 0.22, 0.22, 0.22, bot.yaw + bot.walkPhase * 0.4, r, g, b, 1);
+      }
     }
 
     // Laser Beams

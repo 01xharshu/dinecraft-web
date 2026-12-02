@@ -1,5 +1,7 @@
 export interface TouchCallbacks {
   onPlace: () => void;
+  onAttack: () => void;
+  onCycleWeapon: () => void;
   onCarToggle: () => void;
   onCameraCycle: () => void;
   onOpenShop: () => void;
@@ -13,13 +15,16 @@ export class TouchControls {
   private stickKnob: HTMLElement;
   private lookZone: HTMLElement;
   private carBtn: HTMLButtonElement;
+  private shopBtn: HTMLButtonElement;
   private jumpBtn: HTMLButtonElement;
   private mineBtn: HTMLButtonElement;
+  private attackBtn: HTMLButtonElement;
 
   public joyX = 0; // -1..1 (strafe / steer)
   public joyY = 0; // -1..1 (forward / backward, +1 = forward)
   public jumpHeld = false;
   public mineHeld = false;
+  public attackHeld = false;
   public enabled = false;
 
   private joyPointerId: number | null = null;
@@ -36,6 +41,7 @@ export class TouchControls {
       <div class="touch-look-zone" id="tc-look"></div>
       <div class="touch-top-actions">
         <button class="mc-btn mc-btn-gold tc-pill" id="tc-shop">🛒 SHOP</button>
+        <button class="mc-btn tc-pill" id="tc-wpn">⚔ WPN</button>
         <button class="mc-btn tc-pill" id="tc-cam">📷 CAM</button>
         <button class="mc-btn tc-pill" id="tc-pause">⏸ PAUSE</button>
       </div>
@@ -44,6 +50,7 @@ export class TouchControls {
       </div>
       <div class="touch-action-pad">
         <button class="mc-btn mc-btn-cyan tc-btn hidden" id="tc-car">🚗 CAR</button>
+        <button class="mc-btn mc-btn-gold tc-btn" id="tc-attack">⚔ FIRE</button>
         <button class="mc-btn mc-btn-danger tc-btn tc-mine" id="tc-mine">⛏ MINE</button>
         <button class="mc-btn mc-btn-primary tc-btn" id="tc-place">🧱 PLACE</button>
         <button class="mc-btn tc-btn tc-jump" id="tc-jump">⬆ JUMP</button>
@@ -56,8 +63,10 @@ export class TouchControls {
     this.stickKnob = this.root.querySelector('#tc-knob')!;
     this.lookZone = this.root.querySelector('#tc-look')!;
     this.carBtn = this.root.querySelector('#tc-car')!;
+    this.shopBtn = this.root.querySelector('#tc-shop')!;
     this.jumpBtn = this.root.querySelector('#tc-jump')!;
     this.mineBtn = this.root.querySelector('#tc-mine')!;
+    this.attackBtn = this.root.querySelector('#tc-attack')!;
 
     this.setupEvents();
   }
@@ -70,10 +79,11 @@ export class TouchControls {
     }
   }
 
-  updateContext(canCar: boolean, inCar: boolean): void {
+  updateContext(canCar: boolean, inCar: boolean, nearSeller = false): void {
     this.carBtn.classList.toggle('hidden', !canCar && !inCar);
     this.carBtn.textContent = inCar ? '🚪 EXIT' : '🚗 DRIVE';
     this.jumpBtn.textContent = inCar ? '🛑 BRAKE' : '⬆ JUMP';
+    this.shopBtn.textContent = nearSeller ? '🛍️ SELLER' : '🛒 SHOP';
   }
 
   private resetAll(): void {
@@ -81,6 +91,7 @@ export class TouchControls {
     this.joyY = 0;
     this.jumpHeld = false;
     this.mineHeld = false;
+    this.attackHeld = false;
     this.joyPointerId = null;
     this.lookPointerId = null;
     this.stickKnob.style.transform = 'translate(-50%, -50%)';
@@ -165,11 +176,30 @@ export class TouchControls {
     this.jumpBtn.addEventListener('pointercancel', endJump);
     this.jumpBtn.addEventListener('pointerleave', endJump);
 
+    // Holdable Attack / Fire button
+    this.attackBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.attackHeld = true;
+      this.cb.onAttack();
+    });
+    const endAttack = () => {
+      this.attackHeld = false;
+    };
+    this.attackBtn.addEventListener('pointerup', endAttack);
+    this.attackBtn.addEventListener('pointercancel', endAttack);
+    this.attackBtn.addEventListener('pointerleave', endAttack);
+
     // Tap action buttons
     this.root.querySelector('#tc-place')!.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       this.cb.onPlace();
+    });
+    this.root.querySelector('#tc-wpn')!.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.cb.onCycleWeapon();
     });
     this.carBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();

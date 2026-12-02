@@ -67,6 +67,7 @@ class DinecraftGame {
     pickaxeLevel: 1,
     armorLevel: 1,
     activeWeapon: 'pickaxe' as WeaponType,
+    unlockedWeapons: ['pickaxe'] as WeaponType[],
     inCarId: null as string | null,
     hotbar: [] as HotbarSlot[],
   };
@@ -92,6 +93,12 @@ class DinecraftGame {
   private fpsAccum = 0;
   private fpsFrames = 0;
   private fpsDisplay = 60;
+
+  // Reusable per-frame matrix buffers to eliminate GC churn
+  private projMat = new Float32Array(16);
+  private viewMat = new Float32Array(16);
+  private viewProjMat = new Float32Array(16);
+  private invViewProjMat = new Float32Array(16);
 
   constructor() {
     this.canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -124,6 +131,8 @@ class DinecraftGame {
     });
     this.touch = new TouchControls(this.uiRoot, {
       onPlace: () => this.tryPlaceBlock(),
+      onAttack: () => this.tryAttackDragon(),
+      onCycleWeapon: () => this.cycleWeapon(),
       onCarToggle: () => this.toggleCar(),
       onCameraCycle: () => this.cycleCameraMode(),
       onOpenShop: () => this.openShop(),
@@ -281,6 +290,7 @@ class DinecraftGame {
       pickaxeLevel: 1,
       armorLevel: 1,
       activeWeapon: 'pickaxe',
+      unlockedWeapons: ['pickaxe'],
       inCarId: null,
       hotbar: this.defaultHotbar(),
     };
@@ -325,12 +335,21 @@ class DinecraftGame {
     this.world.reset(save.seed, save.blockDeltas);
     this.world.preloadArea(save.player.x, save.player.z, 3);
 
+    const unlocked = Array.isArray(save.player.unlockedWeapons) && save.player.unlockedWeapons.length > 0
+      ? save.player.unlockedWeapons
+      : (save.player.activeWeapon && save.player.activeWeapon !== 'pickaxe'
+          ? ['pickaxe' as WeaponType, save.player.activeWeapon]
+          : ['pickaxe' as WeaponType]);
+
     this.player = {
       ...this.player,
       ...save.player,
       vx: 0, vy: 0, vz: 0, onGround: false,
       hotbar: save.player.hotbar?.length === 9 ? save.player.hotbar : this.defaultHotbar(),
-      activeWeapon: save.player.activeWeapon || 'pickaxe',
+      unlockedWeapons: unlocked,
+      activeWeapon: unlocked.includes(save.player.activeWeapon || 'pickaxe')
+        ? (save.player.activeWeapon || 'pickaxe')
+        : 'pickaxe',
     };
     this.stats = save.stats || { blocksMined: 0, dragonsSlain: 0, distanceDriven: 0 };
     this.entities.initWorldEntities(save.cars, save.miners, save.drones);
@@ -358,6 +377,7 @@ class DinecraftGame {
         pickaxeLevel: this.player.pickaxeLevel,
         armorLevel: this.player.armorLevel,
         activeWeapon: this.player.activeWeapon,
+        unlockedWeapons: this.player.unlockedWeapons,
         inCarId: this.player.inCarId,
       },
       cars: this.entities.cars.map((c) => ({
@@ -412,12 +432,18 @@ class DinecraftGame {
     });
   }
 
-  private openShop(): void {
+  private openShop(sellerName?: string): void {
     this.screen = 'shop';
     this.sound.updateCarEngine(false, 0);
     if (document.pointerLockElement) document.exitPointerLock();
     this.syncTouchVisibility();
-    this.menus.showShop(this.player.gold, this.player.diamonds);
+    this.menus.showShop(
+      this.player.gold,
+      this.player.diamonds,
+      this.player.unlockedWeapons,
+      this.player.activeWeapon,
+      sellerName
+    );
   }
 
   private openSettings(): void {
@@ -449,10 +475,19 @@ class DinecraftGame {
       this.player.gold += amount * GOLD_PER_DIAMOND;
     }
     this.sound.playCoin();
-    this.menus.showShop(this.player.gold, this.player.diamonds);
+    this.menus.showShop(this.player.gold, this.player.diamonds, this.player.unlockedWeapons, this.player.activeWeapon);
   }
 
   private buyShopItem(item: ShopItem): void {
+    // Allow equipping an already-unlocked weapon without paying again
+    if (item.weaponType && this.player.unlockedWeapons.includes(item.weaponType)) {
+      this.player.activeWeapon = item.weaponType;
+      this.sound.playUiClick();
+      this.hud.showToast(`Equipped ${item.name}!`);
+      this.menus.showShop(this.player.gold, this.player.diamonds, this.player.unlockedWeapons, this.player.activeWeapon);
+      return;
+    }
+
     if (this.player.gold < item.goldCost || this.player.diamonds < item.diamondCost) return;
     this.player.gold -= item.goldCost;
     this.player.diamonds -= item.diamondCost;
@@ -471,7 +506,11 @@ class DinecraftGame {
       this.hud.showToast(`Deployed ${item.name}! Mining nearby ores automatically.`);
     } else if (item.iconKind === 'drone') {
       this.entities.spawnDrone(this.player.x, this.player.y, this.player.z, item.tier || 1);
-      this.hud.showToast(`Launched ${item.name}! Protecting you from Dragons.`);
+      this.hud.showToast(`Launched ${item.name}! Protecting you from Dragons & Monsters.`);
+    } else if (item.weaponType) {
+      this.player.unlockedWeapons.push(item.weaponType);
+      this.player.activeWeapon = item.weaponType;
+      this.hud.showToast(`Bought & Equipped ${item.name}! Press [Q] to cycle weapons.`);
     } else if (item.id === 'pickaxe_up') {
       this.player.pickaxeLevel++;
       this.hud.showToast(`Pickaxe upgraded to Level ${this.player.pickaxeLevel}!`);
@@ -491,7 +530,19 @@ class DinecraftGame {
 
     this.sound.playPurchase();
     this.saveCurrentGame(false);
-    this.menus.showShop(this.player.gold, this.player.diamonds);
+    this.menus.showShop(this.player.gold, this.player.diamonds, this.player.unlockedWeapons, this.player.activeWeapon);
+  }
+
+  private cycleWeapon(): void {
+    const unlocked = this.player.unlockedWeapons;
+    if (unlocked.length <= 1) {
+      this.hud.showToast('Buy Battle Axe, Slingshot, Shotgun, MP5, AK47 or Gatling from Seller [E] / Shop [B]!');
+      return;
+    }
+    const curIdx = unlocked.indexOf(this.player.activeWeapon);
+    const nextIdx = (curIdx + 1) % unlocked.length;
+    this.player.activeWeapon = unlocked[nextIdx];
+    this.hud.showToast(`Equipped ${this.player.activeWeapon.replace('_', ' ').toUpperCase()} [Q]`);
   }
 
   private addBlockToHotbar(blockId: BlockId, count: number): void {
@@ -541,9 +592,16 @@ class DinecraftGame {
       }
 
       if (e.code === 'KeyE') {
-        const nearVillageShop = Math.hypot(this.player.x + 8, this.player.z) < 9;
+        const nearSeller = this.entities.bots.find(
+          (b) => b.isSeller && Math.hypot(b.x - this.player.x, b.y - this.player.y, b.z - this.player.z) < 5.5
+        );
+        const nearVillageShop = Math.hypot(this.player.x + 8, this.player.z) < 9 && this.player.y > 30;
+        if (nearSeller) {
+          this.openShop(nearSeller.name);
+          return;
+        }
         if (nearVillageShop) {
-          this.openShop();
+          this.openShop('Village Shop');
           return;
         }
       }
@@ -565,10 +623,7 @@ class DinecraftGame {
       }
 
       if (e.code === 'KeyQ') {
-        const weapons: WeaponType[] = ['pickaxe', 'axe', 'slingshot', 'shotgun', 'mp5', 'ak47', 'machine_gun'];
-        const next = (weapons.indexOf(this.player.activeWeapon) + 1) % weapons.length;
-        this.player.activeWeapon = weapons[next];
-        this.hud.showToast(`Equipped ${this.player.activeWeapon.replace('_', ' ').toUpperCase()} [Q]`);
+        this.cycleWeapon();
         return;
       }
 
@@ -749,28 +804,17 @@ class DinecraftGame {
     if (this.weaponCooldown > 0) return;
     const weapon = this.player.activeWeapon;
     const firearm = weapon === 'shotgun' || weapon === 'mp5' || weapon === 'ak47' || weapon === 'machine_gun';
-    const range = weapon === 'slingshot' ? 32 : firearm ? 75 : weapon === 'axe' ? 10 : 45;
-    const damage = weapon === 'slingshot' ? 15 : weapon === 'shotgun' ? 44 : weapon === 'mp5' ? 13 : weapon === 'ak47' ? 20 : weapon === 'machine_gun' ? 11 : weapon === 'axe' ? 34 : 18 + this.player.pickaxeLevel * 4;
-    this.weaponCooldown = weapon === 'mp5' || weapon === 'machine_gun' ? 0.12 : weapon === 'ak47' ? 0.18 : weapon === 'shotgun' ? 0.65 : 0.46;
+    const range = weapon === 'slingshot' ? 38 : weapon === 'shotgun' ? 45 : weapon === 'mp5' ? 65 : weapon === 'ak47' ? 75 : weapon === 'machine_gun' ? 85 : weapon === 'axe' ? 10 : 45;
+    const damage = weapon === 'slingshot' ? 18 : weapon === 'shotgun' ? 48 : weapon === 'mp5' ? 15 : weapon === 'ak47' ? 24 : weapon === 'machine_gun' ? 14 : weapon === 'axe' ? 34 : 18 + this.player.pickaxeLevel * 4;
+    this.weaponCooldown = weapon === 'machine_gun' ? 0.1 : weapon === 'mp5' ? 0.12 : weapon === 'ak47' ? 0.18 : weapon === 'shotgun' ? 0.65 : 0.44;
+    const spreadCos = firearm ? 0.96 : 0.94;
     const eye: [number, number, number] = [this.player.x, this.player.y + 1.62, this.player.z];
     const dir = this.getLookDir();
-    if (this.entities.damageHostile(eye, dir, range, damage)) {
+    const hit = this.entities.attackWithWeapon(eye, dir, range, damage, spreadCos, weapon);
+    if (hit) {
       this.sound.playHit();
-      return;
-    }
-    for (const dr of this.entities.dragons) {
-      const vx = dr.x - eye[0];
-      const vy = dr.y - eye[1];
-      const vz = dr.z - eye[2];
-      const dist = Math.hypot(vx, vy, vz);
-      if (dist > range) continue;
-      const dot = (vx * dir[0] + vy * dir[1] + vz * dir[2]) / dist;
-      if (dot > (weapon === 'machine_gun' ? 0.975 : 0.94)) {
-        dr.hp -= damage;
-        dr.hitFlash = 0.2;
-        this.sound.playHit();
-        break;
-      }
+    } else if (firearm || weapon === 'slingshot') {
+      this.sound.playLaser();
     }
   }
 
@@ -977,12 +1021,14 @@ class DinecraftGame {
 
       // Mining raycast & progressive block breaking
       const mineActive = (this.mouseDownLeft || (this.touch?.enabled && this.touch.mineHeld)) && this.player.activeWeapon !== 'machine_gun';
+      const attackHeld = this.mouseDownLeft || (this.touch?.enabled && this.touch.attackHeld);
+      const isAutoWeapon = this.player.activeWeapon === 'machine_gun' || this.player.activeWeapon === 'mp5' || this.player.activeWeapon === 'ak47';
       if (!this.player.inCarId) {
         targetHit = this.getTargetRaycast(camSetup);
         if (mineActive) {
           this.actionSwing = (this.totalTime * 3.8) % 1;
         }
-        if (this.mouseDownLeft && (this.player.activeWeapon === 'machine_gun' || this.player.activeWeapon === 'mp5' || this.player.activeWeapon === 'ak47')) {
+        if (attackHeld && (isAutoWeapon || (this.touch?.enabled && this.touch.attackHeld))) {
           this.tryAttackDragon();
         }
         if (mineActive && targetHit) {
@@ -1063,10 +1109,10 @@ class DinecraftGame {
     const { camPos, lookTarget } = this.getCameraSetup();
 
     const aspect = this.canvas.width / Math.max(1, this.canvas.height);
-    const proj = mat4Perspective((this.settings.fov * Math.PI) / 180, aspect, 0.1, 260);
-    const view = mat4LookAt(camPos, lookTarget);
-    const viewProj = mat4Multiply(proj, view);
-    const invViewProj = mat4Invert(viewProj);
+    const proj = mat4Perspective((this.settings.fov * Math.PI) / 180, aspect, 0.1, 260, this.projMat);
+    const view = mat4LookAt(camPos, lookTarget, [0, 1, 0], this.viewMat);
+    const viewProj = mat4Multiply(proj, view, this.viewProjMat);
+    const invViewProj = mat4Invert(viewProj, this.invViewProjMat);
 
     // Atmosphere & Day/Night + Lava-World underground tint
     const sunAngle = this.timeOfDay * Math.PI * 2;
@@ -1142,11 +1188,12 @@ class DinecraftGame {
       const nearCar = !activeCar
         ? this.entities.findNearestCar(this.player.x, this.player.y, this.player.z, 5.2)
         : null;
-      this.touch.updateContext(Boolean(nearCar), Boolean(activeCar));
       const nearBot =
         this.entities.bots.find(
-          (b) => Math.hypot(b.x - this.player.x, b.y - this.player.y, b.z - this.player.z) < 4.5
+          (b) => Math.hypot(b.x - this.player.x, b.y - this.player.y, b.z - this.player.z) < 5.0
         ) || null;
+      const nearVillageShop = Math.hypot(this.player.x + 8, this.player.z) < 9 && this.player.y > 30;
+      this.touch.updateContext(Boolean(nearCar), Boolean(activeCar), Boolean(nearBot?.isSeller || nearVillageShop));
 
       this.hud.update(
         {
@@ -1171,6 +1218,7 @@ class DinecraftGame {
           nearBot,
           dragonThreat: entRes.dragonThreat,
           nearestDragonDist: entRes.nearestDragonDist,
+          playerSheltered: entRes.playerSheltered,
           dragons: this.entities.dragons,
           bots: this.entities.bots,
           cars: this.entities.cars,

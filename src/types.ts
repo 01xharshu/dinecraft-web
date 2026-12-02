@@ -125,6 +125,7 @@ export interface SavePlayerState {
   pickaxeLevel: number;
   armorLevel: number;
   activeWeapon?: WeaponType;
+  unlockedWeapons?: WeaponType[];
   inCarId: string | null;
 }
 

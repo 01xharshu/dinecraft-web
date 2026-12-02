@@ -1,5 +1,6 @@
 import shaderCode from './shaders.wgsl?raw';
 import { createTextureAtlasCanvas } from './textures';
+import { extractFrustumPlanes, isBoxInFrustum } from './math';
 
 export interface ChunkGpuBuffers {
   opaqueVB: GPUBuffer | null;
@@ -8,6 +9,12 @@ export interface ChunkGpuBuffers {
   transVB: GPUBuffer | null;
   transIB: GPUBuffer | null;
   transIndexCount: number;
+}
+
+export interface RenderChunkEntry {
+  cx: number;
+  cz: number;
+  gpu: ChunkGpuBuffers;
 }
 
 export interface RenderFrameParams {
@@ -21,7 +28,7 @@ export interface RenderFrameParams {
   skyHorizon: [number, number, number];
   fogColor: [number, number, number];
   fogEnd: number;
-  chunks: Iterable<ChunkGpuBuffers>;
+  chunks: readonly RenderChunkEntry[];
   entityVertices: Float32Array; // 10 floats per vert: pos(3), normal(3), color(4)
   entityVertexCount: number;
 }
@@ -43,6 +50,10 @@ export class WebGPURenderer {
 
   private entityVB!: GPUBuffer;
   private entityVBCapacity = 0;
+
+  private uniformData = new Float32Array(56);
+  private frustumPlanes = new Float32Array(24);
+  private visibleTransChunks: ChunkGpuBuffers[] = [];
 
   private width = 1;
   private height = 1;
@@ -253,14 +264,14 @@ export class WebGPURenderer {
   }
 
   render(p: RenderFrameParams): void {
-    const uData = new Float32Array(56);
+    const uData = this.uniformData;
     uData.set(p.viewProj, 0);
     uData.set(p.invViewProj, 16);
-    uData.set([p.cameraPos[0], p.cameraPos[1], p.cameraPos[2], p.time], 32);
-    uData.set([p.sunDir[0], p.sunDir[1], p.sunDir[2], p.undergroundFactor], 36);
-    uData.set([p.skyTop[0], p.skyTop[1], p.skyTop[2], 1], 40);
-    uData.set([p.skyHorizon[0], p.skyHorizon[1], p.skyHorizon[2], 1], 44);
-    uData.set([p.fogColor[0], p.fogColor[1], p.fogColor[2], p.fogEnd], 48);
+    uData[32] = p.cameraPos[0]; uData[33] = p.cameraPos[1]; uData[34] = p.cameraPos[2]; uData[35] = p.time;
+    uData[36] = p.sunDir[0]; uData[37] = p.sunDir[1]; uData[38] = p.sunDir[2]; uData[39] = p.undergroundFactor;
+    uData[40] = p.skyTop[0]; uData[41] = p.skyTop[1]; uData[42] = p.skyTop[2]; uData[43] = 1;
+    uData[44] = p.skyHorizon[0]; uData[45] = p.skyHorizon[1]; uData[46] = p.skyHorizon[2]; uData[47] = 1;
+    uData[48] = p.fogColor[0]; uData[49] = p.fogColor[1]; uData[50] = p.fogColor[2]; uData[51] = p.fogEnd;
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uData);
 
     if (p.entityVertexCount > 0) {
@@ -268,6 +279,11 @@ export class WebGPURenderer {
       this.ensureEntityBuffer(floatCount);
       this.device.queue.writeBuffer(this.entityVB, 0, p.entityVertices.buffer, p.entityVertices.byteOffset, floatCount * 4);
     }
+
+    extractFrustumPlanes(p.viewProj, this.frustumPlanes);
+    const planes = this.frustumPlanes;
+    const transList = this.visibleTransChunks;
+    transList.length = 0;
 
     const encoder = this.device.createCommandEncoder();
     const view = this.context.getCurrentTexture().createView();
@@ -294,13 +310,22 @@ export class WebGPURenderer {
     pass.setPipeline(this.skyPipeline);
     pass.draw(3);
 
-    // 2. Opaque world chunks
+    // 2. Opaque world chunks (frustum-culled to skip offscreen chunks)
     pass.setPipeline(this.opaquePipeline);
-    for (const c of p.chunks) {
+    const chunks = p.chunks;
+    for (let i = 0; i < chunks.length; i++) {
+      const entry = chunks[i];
+      const minX = entry.cx * 16;
+      const minZ = entry.cz * 16;
+      if (!isBoxInFrustum(planes, minX, 0, minZ, minX + 16, 96, minZ + 16)) continue;
+      const c = entry.gpu;
       if (c.opaqueVB && c.opaqueIB && c.opaqueIndexCount > 0) {
         pass.setVertexBuffer(0, c.opaqueVB);
         pass.setIndexBuffer(c.opaqueIB, 'uint32');
         pass.drawIndexed(c.opaqueIndexCount);
+      }
+      if (c.transVB && c.transIB && c.transIndexCount > 0) {
+        transList.push(c);
       }
     }
 
@@ -311,12 +336,13 @@ export class WebGPURenderer {
       pass.draw(p.entityVertexCount);
     }
 
-    // 4. Translucent Water & Lava pass
-    pass.setPipeline(this.transPipeline);
-    for (const c of p.chunks) {
-      if (c.transVB && c.transIB && c.transIndexCount > 0) {
-        pass.setVertexBuffer(0, c.transVB);
-        pass.setIndexBuffer(c.transIB, 'uint32');
+    // 4. Translucent Water & Lava pass (only visible chunks)
+    if (transList.length > 0) {
+      pass.setPipeline(this.transPipeline);
+      for (let i = 0; i < transList.length; i++) {
+        const c = transList[i];
+        pass.setVertexBuffer(0, c.transVB!);
+        pass.setIndexBuffer(c.transIB!, 'uint32');
         pass.drawIndexed(c.transIndexCount);
       }
     }

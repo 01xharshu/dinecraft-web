@@ -25,6 +25,7 @@ export interface HudSnapshot {
   nearBot: NpcBotEntity | null;
   dragonThreat: boolean;
   nearestDragonDist: number;
+  playerSheltered: boolean;
   dragons: DragonEntity[];
   bots: NpcBotEntity[];
   cars: CarEntity[];
@@ -43,10 +44,17 @@ export class HudUI {
   private minimapWrapEl!: HTMLElement;
   private minimapCanvas!: HTMLCanvasElement;
   private minimapCtx!: CanvasRenderingContext2D;
+  private terrainCanvas!: HTMLCanvasElement;
+  private terrainCtx!: CanvasRenderingContext2D;
+  private terrainImg!: ImageData;
+  private lastMapX = 999999;
+  private lastMapZ = 999999;
+  private lastMapLava = false;
   private biomeEl!: HTMLElement;
   private promptEl!: HTMLElement;
   private heartsEl!: HTMLElement;
   private hotbarEl!: HTMLElement;
+  private heldEl!: HTMLElement;
   private carHudEl!: HTMLElement;
   private carSpeedEl!: HTMLElement;
   private carSurfaceEl!: HTMLElement;
@@ -54,6 +62,13 @@ export class HudUI {
   private damageFlashEl!: HTMLElement;
   private routeEl!: HTMLElement;
   private lastHotbarHash = '';
+  private lastChipsHash = '';
+  private lastCompassHash = '';
+  private lastRouteHash = '';
+  private lastBiomeHash = '';
+  private lastHeartsHash = '';
+  private lastPromptHash = '';
+  private lastHeldName = '';
   private minimapTick = 0;
   private onSelectSlot?: (idx: number) => void;
 
@@ -118,12 +133,19 @@ export class HudUI {
     this.promptEl = this.root.querySelector('#hud-prompt')!;
     this.heartsEl = this.root.querySelector('#hud-hearts')!;
     this.hotbarEl = this.root.querySelector('#hud-hotbar')!;
+    this.heldEl = this.root.querySelector('#hud-held-name')!;
     this.carHudEl = this.root.querySelector('#hud-car')!;
     this.carSpeedEl = this.root.querySelector('#hud-car-speed')!;
     this.carSurfaceEl = this.root.querySelector('#hud-car-surface')!;
     this.toastEl = this.root.querySelector('#hud-toasts')!;
     this.damageFlashEl = this.root.querySelector('#hud-damage-flash')!;
     this.routeEl = this.root.querySelector('#hud-route')!;
+
+    this.terrainCanvas = document.createElement('canvas');
+    this.terrainCanvas.width = 48;
+    this.terrainCanvas.height = 48;
+    this.terrainCtx = this.terrainCanvas.getContext('2d')!;
+    this.terrainImg = this.terrainCtx.createImageData(48, 48);
   }
 
   setVisible(visible: boolean): void {
@@ -146,44 +168,59 @@ export class HudUI {
   }
 
   update(s: HudSnapshot, world: WorldManager): void {
-    this.goldEl.textContent = String(s.gold);
-    this.diamondEl.textContent = String(s.diamonds);
+    const goldStr = String(s.gold);
+    if (this.goldEl.textContent !== goldStr) this.goldEl.textContent = goldStr;
+    const diaStr = String(s.diamonds);
+    if (this.diamondEl.textContent !== diaStr) this.diamondEl.textContent = diaStr;
 
-    this.chipsEl.innerHTML = `
-      <span class="chip">🚗 ${s.carsCount}</span>
-      <span class="chip">⛏ ${s.minersCount}</span>
-      <span class="chip">🛸 ${s.dronesCount}</span>
-      <span class="chip">Pick Lv.${s.pickaxeLevel}</span>
-      <span class="chip">Armor Lv.${s.armorLevel}</span>
-      <span class="chip">⚔ ${s.activeWeapon.replace('_', ' ').toUpperCase()} [Q]</span>
-      <span class="chip">[V/F5] Cam</span>
-      <span class="chip">[B] Shop</span>
-      <span class="chip">[ESC] Pause</span>
-      <span class="chip">${s.fps} FPS • ${s.gpuName.slice(0, 14)}</span>
-    `;
+    const chipsHash = `${s.carsCount}|${s.minersCount}|${s.dronesCount}|${s.pickaxeLevel}|${s.armorLevel}|${s.activeWeapon}|${s.fps}`;
+    if (chipsHash !== this.lastChipsHash) {
+      this.lastChipsHash = chipsHash;
+      this.chipsEl.innerHTML = `
+        <span class="chip">🚗 ${s.carsCount}</span>
+        <span class="chip">⛏ ${s.minersCount}</span>
+        <span class="chip">🛸 ${s.dronesCount}</span>
+        <span class="chip">Pick Lv.${s.pickaxeLevel}</span>
+        <span class="chip">Armor Lv.${s.armorLevel}</span>
+        <span class="chip">⚔ ${s.activeWeapon.replace('_', ' ').toUpperCase()} [Q]</span>
+        <span class="chip">[V/F5] Cam</span>
+        <span class="chip">[B] Shop</span>
+        <span class="chip">[ESC] Pause</span>
+        <span class="chip">${s.fps} FPS • ${s.gpuName.slice(0, 14)}</span>
+      `;
+    }
 
     // Compass & Landmarks
     const caveDist = Math.round(Math.hypot(52 - s.playerX, 28 - s.playerZ));
     const roadDist = Math.round(Math.abs(s.playerZ - world.getRoadCenterZ(s.playerX)));
     const riverDist = Math.round(Math.abs(s.playerX - world.getRiverCenterX(s.playerZ)));
-    this.compassEl.innerHTML = `
-      <span class="wp-cave">🔥 Cave->Lava: ${caveDist}m</span>
-      <span class="wp-road">🛣 Road: ${roadDist}m</span>
-      <span class="wp-river">🌊 River: ${riverDist}m</span>
-      <span class="wp-dragon">🐉 Dragon: ${s.nearestDragonDist < 900 ? Math.round(s.nearestDragonDist) + 'm' : 'Far'}</span>
-    `;
+    const dragonLabel = s.nearestDragonDist < 900 ? `${Math.round(s.nearestDragonDist)}m` : 'Far';
+    const compassHash = `${caveDist}|${roadDist}|${riverDist}|${dragonLabel}`;
+    if (compassHash !== this.lastCompassHash) {
+      this.lastCompassHash = compassHash;
+      this.compassEl.innerHTML = `
+        <span class="wp-cave">🔥 Cave->Lava: ${caveDist}m</span>
+        <span class="wp-road">🛣 Road: ${roadDist}m</span>
+        <span class="wp-river">🌊 River: ${riverDist}m</span>
+        <span class="wp-dragon">🐉 Dragon: ${dragonLabel}</span>
+      `;
+    }
     this.dragonAlertEl.classList.toggle('hidden', !s.dragonThreat);
 
-    const landmarks = [
-      { label: '🏛 India Gate', x: 30, z: 4 },
-      { label: '⛺ Explorer Camp', x: 25, z: -18 },
-      { label: '🕳 Cave Gate', x: 52, z: 28 },
-      { label: '⛵ River Boat', x: world.getRiverCenterX(42), z: 42 },
-    ];
-    const nextLandmark = landmarks
-      .map((landmark) => ({ ...landmark, distance: Math.round(Math.hypot(landmark.x - s.playerX, landmark.z - s.playerZ)) }))
-      .sort((a, b) => a.distance - b.distance)[0];
-    this.routeEl.textContent = `NEXT LANDMARK  ${nextLandmark.label}  ${nextLandmark.distance}m`;
+    const boatX = world.getRiverCenterX(42);
+    let bestLabel = '🏛 India Gate';
+    let bestLandmarkDist = Math.round(Math.hypot(30 - s.playerX, 4 - s.playerZ));
+    const dCamp = Math.round(Math.hypot(25 - s.playerX, -18 - s.playerZ));
+    if (dCamp < bestLandmarkDist) { bestLandmarkDist = dCamp; bestLabel = '⛺ Explorer Camp'; }
+    if (caveDist < bestLandmarkDist) { bestLandmarkDist = caveDist; bestLabel = '🕳 Cave Gate'; }
+    const dBoat = Math.round(Math.hypot(boatX - s.playerX, 42 - s.playerZ));
+    if (dBoat < bestLandmarkDist) { bestLandmarkDist = dBoat; bestLabel = '⛵ River Boat'; }
+
+    const routeHash = `${bestLabel}|${bestLandmarkDist}`;
+    if (routeHash !== this.lastRouteHash) {
+      this.lastRouteHash = routeHash;
+      this.routeEl.textContent = `NEXT LANDMARK  ${bestLabel}  ${bestLandmarkDist}m`;
+    }
 
     // Biome indicator
     let biome = 'Open Meadows';
@@ -192,32 +229,58 @@ export class HudUI {
     else if (roadDist <= 3) biome = '🛣 Paved Highway';
     else if (riverDist <= 7) biome = '🌊 River Crossing';
     else if (s.playerY >= 64) biome = '🏔 Snowy Mountain Peaks';
-    this.biomeEl.textContent = `${biome} (${Math.round(s.playerX)}, ${Math.round(s.playerY)}, ${Math.round(s.playerZ)})`;
+    const rx = Math.round(s.playerX), ry = Math.round(s.playerY), rz = Math.round(s.playerZ);
+    const biomeHash = `${biome}|${rx}|${ry}|${rz}|${s.playerSheltered ? 1 : 0}`;
+    if (biomeHash !== this.lastBiomeHash) {
+      this.lastBiomeHash = biomeHash;
+      const safeTag = s.playerSheltered && s.playerY > 34 ? ' • Indoors' : '';
+      this.biomeEl.textContent = `${biome}${safeTag} (${rx}, ${ry}, ${rz})`;
+    }
 
     // Hearts
-    const heartSlots = 10;
-    const filled = Math.ceil((s.health / s.maxHealth) * heartSlots);
-    let heartsHtml = '';
-    for (let i = 0; i < heartSlots; i++) {
-      heartsHtml += `<span class="heart ${i < filled ? 'full' : 'empty'}">♥</span>`;
+    const hpRounded = Math.max(0, Math.round(s.health));
+    const heartsHash = `${hpRounded}/${s.maxHealth}`;
+    if (heartsHash !== this.lastHeartsHash) {
+      this.lastHeartsHash = heartsHash;
+      const heartSlots = 10;
+      const filled = Math.ceil((s.health / s.maxHealth) * heartSlots);
+      let heartsHtml = '';
+      for (let i = 0; i < heartSlots; i++) {
+        heartsHtml += `<span class="heart ${i < filled ? 'full' : 'empty'}">♥</span>`;
+      }
+      heartsHtml += `<span class="health-num">${hpRounded}/${s.maxHealth}</span>`;
+      this.heartsEl.innerHTML = heartsHtml;
     }
-    heartsHtml += `<span class="health-num">${Math.max(0, Math.round(s.health))}/${s.maxHealth}</span>`;
-    this.heartsEl.innerHTML = heartsHtml;
 
     // Prompt banner
     const prompts: string[] = [];
     if (!s.inCar && s.nearCar) prompts.push('Press [F] to Drive Car');
     const nearShop = Math.hypot(s.playerX + 8, s.playerZ) < 8.5 && s.playerY > 30;
-    if (nearShop) prompts.push('🏪 Village Shop — Press [E] or [B] to Buy Cars, Miners & Drones!');
-    if (s.nearBot) prompts.push(`🤖 ${s.nearBot.name}: "Mine Gold & Diamond ores nearby, then buy Drones & Cars in the Shop [B]!"`);
+    if (s.nearBot?.isSeller) {
+      prompts.push(`🛍️ ${s.nearBot.name} — Press [E] or [B] to Buy Weapons, Drones, Cars & Items!`);
+    } else if (nearShop) {
+      prompts.push('🏪 Village Shop — Press [E] or [B] to Buy Weapons, Cars, Miners & Drones!');
+    } else if (s.nearBot) {
+      prompts.push(`🤖 ${s.nearBot.name}: "Run inside the Shop or stay under cover if a Dragon attacks!"`);
+    }
+    if (s.playerSheltered && s.nearestDragonDist < 42 && s.playerY > 34) {
+      prompts.push('🏠 Sheltered Indoors — Sky Dragons cannot hit you here');
+    }
+
+    let promptText = '';
     if (prompts.length > 0) {
-      this.promptEl.textContent = prompts.join('  •  ');
-      this.promptEl.classList.remove('hidden');
+      promptText = prompts.join('  •  ');
     } else if (s.dronesCount === 0 || s.carsCount === 0 || s.minersCount === 0) {
-      this.promptEl.textContent = `🎯 Goal: Mine Gold & Diamond ores around Spawn (${s.gold}G / ${s.diamonds}D) → Press [B] to unlock Miner (32G), Drone (40G) & Car (45G)!`;
-      this.promptEl.classList.remove('hidden');
-    } else {
-      this.promptEl.classList.add('hidden');
+      promptText = `🎯 Mine Gold & Diamond ores around Spawn (${s.gold}G / ${s.diamonds}D) → Visit Seller [E]/[B] for Weapons, Drones & Cars!`;
+    }
+    if (promptText !== this.lastPromptHash) {
+      this.lastPromptHash = promptText;
+      if (promptText) {
+        this.promptEl.textContent = promptText;
+        this.promptEl.classList.remove('hidden');
+      } else {
+        this.promptEl.classList.add('hidden');
+      }
     }
 
     // Car Dashboard
@@ -234,8 +297,13 @@ export class HudUI {
 
     // Hotbar
     const held = s.hotbar[s.selectedSlot];
-    const heldEl = this.root.querySelector('#hud-held-name')!;
-    heldEl.textContent = held && held.count > 0 ? BLOCK_META[held.blockId].name : 'Hand / Pickaxe';
+    const heldName = held && held.count > 0
+      ? `${BLOCK_META[held.blockId].name} • ⚔ ${s.activeWeapon.replace('_', ' ').toUpperCase()}`
+      : `⚔ ${s.activeWeapon.replace('_', ' ').toUpperCase()}`;
+    if (heldName !== this.lastHeldName) {
+      this.lastHeldName = heldName;
+      this.heldEl.textContent = heldName;
+    }
 
     const hash = s.selectedSlot + ':' + s.hotbar.map((h) => `${h.blockId}x${h.count}`).join(',');
     if (hash !== this.lastHotbarHash) {
@@ -257,9 +325,9 @@ export class HudUI {
       });
     }
 
-    // Minimap (update every ~4 frames)
+    // Minimap (update every ~6 frames; terrain layer cached unless moved >= 3 blocks)
     this.minimapWrapEl.classList.toggle('hidden', !s.showMinimap);
-    if (s.showMinimap && (++this.minimapTick % 4 === 0)) {
+    if (s.showMinimap && (++this.minimapTick % 6 === 0)) {
       this.drawMinimap(s, world);
     }
   }
@@ -269,40 +337,57 @@ export class HudUI {
     const size = 96;
     const scale = 2; // 2 blocks per pixel -> 192x192 blocks radar!
     const half = size / 2;
+    const isLava = s.playerY < 22;
 
-    if (s.playerY < 22) {
-      ctx.fillStyle = '#240804';
-      ctx.fillRect(0, 0, size, size);
-      // Lava glow circles
-      ctx.fillStyle = '#d84315';
-      ctx.fillRect(10, 10, size - 20, size - 20);
-    } else {
-      for (let py = 0; py < size; py += 2) {
-        for (let px = 0; px < size; px += 2) {
-          const wx = s.playerX + (px - half) * scale;
-          const wz = s.playerZ + (py - half) * scale;
-          const roadDist = Math.abs(wz - world.getRoadCenterZ(wx));
-          const riverDist = Math.abs(wx - world.getRiverCenterX(wz));
-          if (roadDist <= 3.2) {
-            ctx.fillStyle = '#454a52';
-          } else if (riverDist <= 6.8) {
-            ctx.fillStyle = '#1e88e5';
+    if (
+      isLava !== this.lastMapLava ||
+      Math.abs(s.playerX - this.lastMapX) >= 3 ||
+      Math.abs(s.playerZ - this.lastMapZ) >= 3
+    ) {
+      this.lastMapX = s.playerX;
+      this.lastMapZ = s.playerZ;
+      this.lastMapLava = isLava;
+      const data = this.terrainImg.data;
+      for (let gy = 0; gy < 48; gy++) {
+        for (let gx = 0; gx < 48; gx++) {
+          const idx = (gy * 48 + gx) * 4;
+          let r = 62, g = 122, b = 52;
+          if (isLava) {
+            const border = gx < 5 || gx >= 43 || gy < 5 || gy >= 43;
+            r = border ? 36 : 216;
+            g = border ? 8 : 67;
+            b = border ? 4 : 21;
           } else {
-            const h = world.getSurfaceHeight(wx, wz);
-            ctx.fillStyle = h >= 66 ? '#e3f2fd' : (h >= 54 ? '#6d7578' : '#3e7a34');
+            const wx = s.playerX + (gx * 2 - half) * scale;
+            const wz = s.playerZ + (gy * 2 - half) * scale;
+            const roadDist = Math.abs(wz - world.getRoadCenterZ(wx));
+            const riverDist = Math.abs(wx - world.getRiverCenterX(wz));
+            if (roadDist <= 3.2) {
+              r = 69; g = 74; b = 82;
+            } else if (riverDist <= 6.8) {
+              r = 30; g = 136; b = 229;
+            } else {
+              const h = world.getSurfaceHeight(wx, wz);
+              if (h >= 66) { r = 227; g = 242; b = 253; }
+              else if (h >= 54) { r = 109; g = 117; b = 120; }
+            }
           }
-          ctx.fillRect(px, py, 2, 2);
+          data[idx] = r; data[idx + 1] = g; data[idx + 2] = b; data[idx + 3] = 255;
         }
       }
+      this.terrainCtx.putImageData(this.terrainImg, 0, 0);
     }
 
-    const toMap = (wx: number, wz: number): [number, number] => [
-      half + (wx - s.playerX) / scale,
-      half + (wz - s.playerZ) / scale,
-    ];
+    ctx.imageSmoothingEnabled = false;
+    const dxOff = ((this.lastMapX - s.playerX) / scale);
+    const dzOff = ((this.lastMapZ - s.playerZ) / scale);
+    ctx.drawImage(this.terrainCanvas, dxOff, dzOff, size, size);
+
+    const toMapX = (wx: number) => half + (wx - s.playerX) / scale;
+    const toMapZ = (wz: number) => half + (wz - s.playerZ) / scale;
 
     // Cave Entrance marker
-    const [cx, cz] = toMap(52, 28);
+    const cx = toMapX(52), cz = toMapZ(28);
     if (cx >= 0 && cx <= size && cz >= 0 && cz <= size) {
       ctx.fillStyle = '#ff6d00';
       ctx.fillRect(cx - 3, cz - 3, 6, 6);
@@ -311,22 +396,19 @@ export class HudUI {
     // Cars
     ctx.fillStyle = '#00e5ff';
     for (const c of s.cars) {
-      const [mx, mz] = toMap(c.x, c.z);
-      ctx.fillRect(mx - 2, mz - 2, 4, 4);
+      ctx.fillRect(toMapX(c.x) - 2, toMapZ(c.z) - 2, 4, 4);
     }
 
-    // Bots
-    ctx.fillStyle = '#69f0ae';
+    // Bots & Sellers
     for (const b of s.bots) {
-      const [mx, mz] = toMap(b.x, b.z);
-      ctx.fillRect(mx - 1.5, mz - 1.5, 3, 3);
+      ctx.fillStyle = b.isSeller ? '#ffd54f' : '#69f0ae';
+      ctx.fillRect(toMapX(b.x) - 1.5, toMapZ(b.z) - 1.5, b.isSeller ? 4 : 3, b.isSeller ? 4 : 3);
     }
 
     // Dragons
     ctx.fillStyle = '#ea80fc';
     for (const d of s.dragons) {
-      const [mx, mz] = toMap(d.x, d.z);
-      ctx.fillRect(mx - 2.5, mz - 2.5, 5, 5);
+      ctx.fillRect(toMapX(d.x) - 2.5, toMapZ(d.z) - 2.5, 5, 5);
     }
 
     // Player arrow at center

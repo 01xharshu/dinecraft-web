@@ -286,7 +286,7 @@ export function getBlockIconUrl(blockId: BlockId): string {
   return url;
 }
 
-export function getShopItemIconUrl(kind: 'car' | 'miner' | 'drone' | 'gold' | 'diamond' | 'pickaxe' | 'armor' | 'heal'): string {
+export function getShopItemIconUrl(kind: 'car' | 'miner' | 'drone' | 'weapon' | 'gold' | 'diamond' | 'pickaxe' | 'armor' | 'heal'): string {
   const key = `s_${kind}`;
   if (iconCache.has(key)) return iconCache.get(key)!;
 
@@ -325,6 +325,12 @@ export function getShopItemIconUrl(kind: 'car' | 'miner' | 'drone' | 'gold' | 'd
     px(5, 6, 6, 4, '#37474f');
     px(7, 7, 2, 2, '#ff1744');
     px(7, 10, 2, 4, '#00e5ff');
+  } else if (kind === 'weapon') {
+    px(2, 7, 10, 3, '#37474f');
+    px(11, 8, 3, 2, '#90a4ae');
+    px(4, 10, 2, 4, '#5d4037');
+    px(7, 10, 2, 2, '#263238');
+    px(3, 6, 4, 1, '#ffb300');
   } else if (kind === 'gold') {
     px(4, 3, 8, 10, '#fdd835');
     px(3, 5, 10, 6, '#fbc02d');

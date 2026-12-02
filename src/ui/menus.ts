@@ -1,4 +1,4 @@
-import { GameSettings } from '../types';
+import { GameSettings, WeaponType } from '../types';
 import { GOLD_PER_DIAMOND, SHOP_ITEMS, ShopItem } from '../economy/shopSystem';
 import { CookieSaveSummary } from '../storage/saveSystem';
 import { getBlockIconUrl, getShopItemIconUrl } from '../render/textures';
@@ -29,8 +29,12 @@ export class MenusUI {
   private deadEl: HTMLElement;
   private fileInput: HTMLInputElement;
 
-  private shopCategory: 'all' | 'vehicles' | 'bots' | 'upgrades' | 'blocks' = 'all';
+  private shopCategory: 'all' | 'weapons' | 'vehicles' | 'bots' | 'upgrades' | 'blocks' = 'all';
   private returnScreenFromSettings: 'title' | 'paused' = 'title';
+  private lastShopContext: { unlockedWeapons: WeaponType[]; activeWeapon: WeaponType; sellerName?: string } = {
+    unlockedWeapons: ['pickaxe'],
+    activeWeapon: 'pickaxe',
+  };
 
   constructor(parent: HTMLElement, private cb: MenuCallbacks) {
     this.fileInput = document.createElement('input');
@@ -106,11 +110,11 @@ export class MenusUI {
         </div>
         <div class="controls-grid">
           <div><b>WASD + Space</b> Move & Jump</div>
-          <div><b>Click Hold / Right</b> Mine & Place</div>
+          <div><b>Click Hold / Right</b> Attack/Mine & Place</div>
+          <div><b>Q / E</b> Switch Weapon / Talk to Seller</div>
           <div><b>V / F5</b> 3rd ↔ 1st Person</div>
           <div><b>F</b> Enter / Exit Car</div>
-          <div><b>B</b> Shop & Gold↔Dia</div>
-          <div><b>ESC</b> Pause & Save File</div>
+          <div><b>B / ESC</b> Shop & Pause Menu</div>
         </div>
       </div>
     `;
@@ -161,7 +165,14 @@ export class MenusUI {
     this.pauseEl.querySelector('#btn-quit-title')!.addEventListener('click', () => this.cb.onQuitToTitle());
   }
 
-  showShop(gold: number, diamonds: number): void {
+  showShop(
+    gold: number,
+    diamonds: number,
+    unlockedWeapons: WeaponType[] = this.lastShopContext.unlockedWeapons,
+    activeWeapon: WeaponType = this.lastShopContext.activeWeapon,
+    sellerName: string | undefined = this.lastShopContext.sellerName
+  ): void {
+    this.lastShopContext = { unlockedWeapons, activeWeapon, sellerName };
     this.hideAll();
     this.shopEl.classList.remove('hidden');
 
@@ -176,10 +187,20 @@ export class MenusUI {
             ? getBlockIconUrl(item.blockId)
             : getShopItemIconUrl(item.iconKind === 'block' ? 'gold' : item.iconKind);
 
-        const canAfford = gold >= item.goldCost && diamonds >= item.diamondCost;
+        const isOwnedWeapon = Boolean(item.weaponType && unlockedWeapons.includes(item.weaponType));
+        const isEquipped = Boolean(item.weaponType && activeWeapon === item.weaponType);
+        const canAfford = isOwnedWeapon || (gold >= item.goldCost && diamonds >= item.diamondCost);
+
         const priceParts: string[] = [];
-        if (item.goldCost > 0) priceParts.push(`<span class="gold-val">${item.goldCost} GOLD</span>`);
-        if (item.diamondCost > 0) priceParts.push(`<span class="diamond-val">${item.diamondCost} DIA</span>`);
+        if (isOwnedWeapon) {
+          priceParts.push(`<span style="color:#a5d6a7;font-weight:700;">OWNED</span>`);
+        } else {
+          if (item.goldCost > 0) priceParts.push(`<span class="gold-val">${item.goldCost} GOLD</span>`);
+          if (item.diamondCost > 0) priceParts.push(`<span class="diamond-val">${item.diamondCost} DIA</span>`);
+        }
+
+        const btnClass = isEquipped ? 'mc-btn-cyan' : isOwnedWeapon ? 'mc-btn-gold' : 'mc-btn-primary';
+        const btnLabel = isEquipped ? 'EQUIPPED' : isOwnedWeapon ? 'EQUIP' : 'BUY';
 
         return `
           <div class="shop-item">
@@ -192,17 +213,21 @@ export class MenusUI {
             </div>
             <div class="shop-item-foot">
               <div class="price-tag">${priceParts.join(' + ')}</div>
-              <button class="mc-btn mc-btn-primary buy-btn" data-id="${item.id}" ${canAfford ? '' : 'disabled'}>BUY</button>
+              <button class="mc-btn ${btnClass} buy-btn" data-id="${item.id}" ${isEquipped || !canAfford ? 'disabled' : ''}>${btnLabel}</button>
             </div>
           </div>
         `;
       })
       .join('');
 
+    const headerTitle = sellerName
+      ? `🛍️ ${sellerName.toUpperCase()} — ITEMS & WEAPONS`
+      : '🛒 DINECRAFT SHOP & EXCHANGE';
+
     this.shopEl.innerHTML = `
       <div class="mc-panel menu-wide">
         <div class="menu-header">
-          <h2 class="menu-title">🛒 DINECRAFT SHOP & EXCHANGE</h2>
+          <h2 class="menu-title">${headerTitle}</h2>
           <button class="mc-btn mc-btn-danger" id="btn-shop-close">✕ Close [B]</button>
         </div>
 
@@ -214,17 +239,18 @@ export class MenusUI {
           <div class="exchange-panel">
             <span style="font-size:12px;color:#d6cfc4;">EXCHANGE (${GOLD_PER_DIAMOND}G = 1D):</span>
             <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="1" ${gold >= GOLD_PER_DIAMOND ? '' : 'disabled'}>${GOLD_PER_DIAMOND}G → 1D</button>
-            <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="5" ${gold >= 50 ? '' : 'disabled'}>50G → 5D</button>
+            <button class="mc-btn mc-btn-cyan conv-btn" data-dir="goldToDiamond" data-amt="5" ${gold >= GOLD_PER_DIAMOND * 5 ? '' : 'disabled'}>${GOLD_PER_DIAMOND * 5}G → 5D</button>
             <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="1" ${diamonds >= 1 ? '' : 'disabled'}>1D → ${GOLD_PER_DIAMOND}G</button>
-            <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="5" ${diamonds >= 5 ? '' : 'disabled'}>5D → 50G</button>
+            <button class="mc-btn mc-btn-gold conv-btn" data-dir="diamondToGold" data-amt="5" ${diamonds >= 5 ? '' : 'disabled'}>5D → ${GOLD_PER_DIAMOND * 5}G</button>
           </div>
         </div>
 
         <div class="shop-tabs">
           <button class="mc-btn tab-btn ${this.shopCategory === 'all' ? 'mc-btn-gold' : ''}" data-cat="all">All</button>
-          <button class="mc-btn tab-btn ${this.shopCategory === 'vehicles' ? 'mc-btn-gold' : ''}" data-cat="vehicles">🚗 Cars</button>
+          <button class="mc-btn tab-btn ${this.shopCategory === 'weapons' ? 'mc-btn-gold' : ''}" data-cat="weapons">⚔ Weapons</button>
           <button class="mc-btn tab-btn ${this.shopCategory === 'bots' ? 'mc-btn-gold' : ''}" data-cat="bots">⛏ Miners & 🛸 Drones</button>
-          <button class="mc-btn tab-btn ${this.shopCategory === 'upgrades' ? 'mc-btn-gold' : ''}" data-cat="upgrades">⚔ Upgrades</button>
+          <button class="mc-btn tab-btn ${this.shopCategory === 'vehicles' ? 'mc-btn-gold' : ''}" data-cat="vehicles">🚗 Cars</button>
+          <button class="mc-btn tab-btn ${this.shopCategory === 'upgrades' ? 'mc-btn-gold' : ''}" data-cat="upgrades">🛡 Upgrades</button>
           <button class="mc-btn tab-btn ${this.shopCategory === 'blocks' ? 'mc-btn-gold' : ''}" data-cat="blocks">🧱 Blocks</button>
         </div>
 
@@ -236,7 +262,7 @@ export class MenusUI {
     this.shopEl.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.shopCategory = btn.getAttribute('data-cat') as typeof this.shopCategory;
-        this.showShop(gold, diamonds);
+        this.showShop(gold, diamonds, unlockedWeapons, activeWeapon, sellerName);
       });
     });
     this.shopEl.querySelectorAll('.conv-btn').forEach((btn) => {

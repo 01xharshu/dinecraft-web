@@ -1,7 +1,13 @@
-export function mat4Perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
+export function mat4Perspective(
+  fovRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+  out = new Float32Array(16)
+): Float32Array {
   const f = 1.0 / Math.tan(fovRad / 2);
   const nf = 1 / (near - far);
-  const out = new Float32Array(16);
+  out.fill(0);
   out[0] = f / aspect;
   out[5] = f;
   out[10] = far * nf;
@@ -13,7 +19,8 @@ export function mat4Perspective(fovRad: number, aspect: number, near: number, fa
 export function mat4LookAt(
   eye: [number, number, number],
   target: [number, number, number],
-  up: [number, number, number] = [0, 1, 0]
+  up: [number, number, number] = [0, 1, 0],
+  out = new Float32Array(16)
 ): Float32Array {
   let zx = eye[0] - target[0];
   let zy = eye[1] - target[1];
@@ -31,7 +38,6 @@ export function mat4LookAt(
   const yy = zz * xx - zx * xz;
   const yz = zx * xy - zy * xx;
 
-  const out = new Float32Array(16);
   out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
   out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
   out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
@@ -42,22 +48,23 @@ export function mat4LookAt(
   return out;
 }
 
-export function mat4Multiply(a: Float32Array, b: Float32Array): Float32Array {
-  const out = new Float32Array(16);
+export function mat4Multiply(
+  a: Float32Array,
+  b: Float32Array,
+  out = new Float32Array(16)
+): Float32Array {
   for (let col = 0; col < 4; col++) {
-    for (let row = 0; row < 4; row++) {
-      out[col * 4 + row] =
-        a[0 * 4 + row] * b[col * 4 + 0] +
-        a[1 * 4 + row] * b[col * 4 + 1] +
-        a[2 * 4 + row] * b[col * 4 + 2] +
-        a[3 * 4 + row] * b[col * 4 + 3];
-    }
+    const c = col * 4;
+    const b0 = b[c], b1 = b[c + 1], b2 = b[c + 2], b3 = b[c + 3];
+    out[c]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+    out[c + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+    out[c + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
   }
   return out;
 }
 
-export function mat4Invert(m: Float32Array): Float32Array {
-  const out = new Float32Array(16);
+export function mat4Invert(m: Float32Array, out = new Float32Array(16)): Float32Array {
   const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
   const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
   const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
@@ -97,4 +104,46 @@ export function mat4Invert(m: Float32Array): Float32Array {
   out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
   out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
   return out;
+}
+
+/** Extracts 6 clip-space frustum planes (Gribb/Hartmann, column-major WebGPU depth [0,1]). */
+export function extractFrustumPlanes(m: Float32Array, out: Float32Array): void {
+  // Left: row3 + row0
+  out[0] = m[3] + m[0]; out[1] = m[7] + m[4]; out[2] = m[11] + m[8]; out[3] = m[15] + m[12];
+  // Right: row3 - row0
+  out[4] = m[3] - m[0]; out[5] = m[7] - m[4]; out[6] = m[11] - m[8]; out[7] = m[15] - m[12];
+  // Bottom: row3 + row1
+  out[8] = m[3] + m[1]; out[9] = m[7] + m[5]; out[10] = m[11] + m[9]; out[11] = m[15] + m[13];
+  // Top: row3 - row1
+  out[12] = m[3] - m[1]; out[13] = m[7] - m[5]; out[14] = m[11] - m[9]; out[15] = m[15] - m[13];
+  // Near (WebGPU z >= 0): row2
+  out[16] = m[2]; out[17] = m[6]; out[18] = m[10]; out[19] = m[14];
+  // Far: row3 - row2
+  out[20] = m[3] - m[2]; out[21] = m[7] - m[6]; out[22] = m[11] - m[10]; out[23] = m[15] - m[14];
+
+  for (let p = 0; p < 24; p += 4) {
+    const inv = 1 / (Math.hypot(out[p], out[p + 1], out[p + 2]) || 1);
+    out[p] *= inv;
+    out[p + 1] *= inv;
+    out[p + 2] *= inv;
+    out[p + 3] *= inv;
+  }
+}
+
+export function isBoxInFrustum(
+  planes: Float32Array,
+  minX: number, minY: number, minZ: number,
+  maxX: number, maxY: number, maxZ: number
+): boolean {
+  for (let p = 0; p < 24; p += 4) {
+    const a = planes[p];
+    const b = planes[p + 1];
+    const c = planes[p + 2];
+    const d = planes[p + 3];
+    const px = a >= 0 ? maxX : minX;
+    const py = b >= 0 ? maxY : minY;
+    const pz = c >= 0 ? maxZ : minZ;
+    if (a * px + b * py + c * pz + d < 0) return false;
+  }
+  return true;
 }

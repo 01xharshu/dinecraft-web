@@ -1,14 +1,15 @@
-import { BlockId } from '../types';
+import { BlockId, WeaponType } from '../types';
 
 export interface ShopItem {
   id: string;
   name: string;
   description: string;
-  category: 'vehicles' | 'bots' | 'upgrades' | 'blocks';
+  category: 'vehicles' | 'bots' | 'weapons' | 'upgrades' | 'blocks';
   goldCost: number;
   diamondCost: number;
-  iconKind: 'car' | 'miner' | 'drone' | 'pickaxe' | 'armor' | 'heal' | 'block';
+  iconKind: 'car' | 'miner' | 'drone' | 'weapon' | 'pickaxe' | 'armor' | 'heal' | 'block';
   blockId?: BlockId;
+  weaponType?: WeaponType;
   carColor?: string;
   tier?: number;
 }
@@ -78,6 +79,66 @@ export const SHOP_ITEMS: ShopItem[] = [
     diamondCost: 9,
     iconKind: 'drone',
     tier: 2,
+  },
+  {
+    id: 'weapon_axe',
+    name: 'Battle Axe',
+    description: 'Heavy melee cleave (34 DMG) vs Zombies & Hulks + 1.65x faster Wood chopping.',
+    category: 'weapons',
+    goldCost: 22,
+    diamondCost: 0,
+    iconKind: 'weapon',
+    weaponType: 'axe',
+  },
+  {
+    id: 'weapon_slingshot',
+    name: 'Crystal Slingshot',
+    description: 'Long-range pellet launcher (38m range, 18 DMG) to snipe Dragons & Zombies.',
+    category: 'weapons',
+    goldCost: 30,
+    diamondCost: 0,
+    iconKind: 'weapon',
+    weaponType: 'slingshot',
+  },
+  {
+    id: 'weapon_shotgun',
+    name: 'Voxel Combat Shotgun',
+    description: 'Heavy blast (48 DMG, 45m range) that stuns Zombies, Hulks & Dragons.',
+    category: 'weapons',
+    goldCost: 55,
+    diamondCost: 0,
+    iconKind: 'weapon',
+    weaponType: 'shotgun',
+  },
+  {
+    id: 'weapon_mp5',
+    name: 'MP5 Tactical SMG',
+    description: 'Hold Fire for rapid automatic rounds (65m range, 15 DMG/shot).',
+    category: 'weapons',
+    goldCost: 75,
+    diamondCost: 0,
+    iconKind: 'weapon',
+    weaponType: 'mp5',
+  },
+  {
+    id: 'weapon_ak47',
+    name: 'AK-47 Assault Rifle',
+    description: 'High-power automatic rifle (75m range, 24 DMG/shot) for Dragon hunting.',
+    category: 'weapons',
+    goldCost: 0,
+    diamondCost: 6,
+    iconKind: 'weapon',
+    weaponType: 'ak47',
+  },
+  {
+    id: 'weapon_machine_gun',
+    name: 'Gatling Machine Gun',
+    description: 'Rapid-fire heavy rotary cannon (85m range) that shreds Sky Dragons & Hulks!',
+    category: 'weapons',
+    goldCost: 0,
+    diamondCost: 12,
+    iconKind: 'weapon',
+    weaponType: 'machine_gun',
   },
   {
     id: 'pickaxe_up',
